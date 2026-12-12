@@ -1,16 +1,15 @@
 #pragma once
 
-#if defined(_WIN32) && defined(COLBY_CORE_BUILD)
-	#define COLBY_CORE_API __declspec(dllexport)
-#elif defined(_WIN32)
-	#define COLBY_CORE_API __declspec(dllimport)
-#else
-	#define COLBY_CORE_API
-#endif
+// foundations shared by every colby crate.
+//
+// the crate owns the error type and its construction macros, the structured
+// logger, deterministic randomness, the fixed-step clock, math types and the
+// small utilities everything above it depends on.
 
-namespace colby::core {
-
-	/// returns zero while this crate is a port scaffold.
-	[[nodiscard]] COLBY_CORE_API int scaffold_version();
-
-} // namespace colby::core
+#include "core/api.hpp"
+#include "core/error.hpp"
+#include "core/log.hpp"
+#include "core/math.hpp"
+#include "core/random.hpp"
+#include "core/time.hpp"
+#include "core/utils.hpp"

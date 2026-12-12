@@ -28,6 +28,13 @@ function(colby_configure_target target)
 		endif()
 	endif()
 
+	# mingw's c++ runtime otherwise lives beside the compiler rather than in
+	# windows, and ctest cannot load even a correct executable from another
+	# shell. the ucrt itself remains dynamically linked.
+	if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+		target_link_options("${target}" PRIVATE -static-libstdc++ -static-libgcc)
+	endif()
+
 	if(COLBY_ENABLE_ASAN)
 		if(colby_msvc_frontend)
 			target_compile_options("${target}" PRIVATE /fsanitize=address /Zi)

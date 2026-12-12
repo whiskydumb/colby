@@ -12,6 +12,8 @@ Checks: >
     -cppcoreguidelines-avoid-do-while,
     -cppcoreguidelines-avoid-non-const-global-variables,
     -cppcoreguidelines-non-private-member-variables-in-classes,
+    -cppcoreguidelines-avoid-magic-numbers,
+    -readability-magic-numbers,
     -cppcoreguidelines-pro-bounds-pointer-arithmetic,
     -cppcoreguidelines-pro-type-reinterpret-cast,
     -cppcoreguidelines-pro-type-union-access,
