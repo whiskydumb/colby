@@ -20,11 +20,15 @@ endif()
 add_library(
 	colby_core
 	SHARED
+		abi/camera.cpp
 		abi/cvar.cpp
 		abi/entity.cpp
 		abi/ident.cpp
+		abi/material.cpp
+		abi/mesh.cpp
 		abi/names.cpp
 		abi/record.cpp
+		abi/texture.cpp
 		error.cpp
 		half.cpp
 		log.cpp

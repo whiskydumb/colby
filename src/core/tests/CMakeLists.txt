@@ -3,6 +3,10 @@ colby_add_doctest(
 	colby::core
 	main.cpp
 	abi_tests.cpp
+	camera_tests.cpp
+	material_tests.cpp
+	mesh_tests.cpp
+	texture_tests.cpp
 	defer_tests.cpp
 	error_tests.cpp
 	half_tests.cpp

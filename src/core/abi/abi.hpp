@@ -2,6 +2,7 @@
 
 // the plain-data boundary between the host and a hot-reloaded game module.
 
+#include "core/abi/camera.hpp"
 #include "core/abi/cvar.hpp"
 #include "core/abi/decal.hpp"
 #include "core/abi/entity.hpp"

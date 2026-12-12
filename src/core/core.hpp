@@ -13,4 +13,5 @@
 #include "core/math.hpp"
 #include "core/random.hpp"
 #include "core/time.hpp"
+#include "core/unwrap.hpp"
 #include "core/utils.hpp"
