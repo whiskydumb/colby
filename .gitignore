@@ -15,6 +15,14 @@ CMakeUserPresets.json
 .vs/
 *.user
 
+# dependency downloads and their generated build trees. FetchContent keeps
+# these inside the ignored build directories; the explicit entries also cover
+# a shared local cache or an accidental manual extraction.
+/.deps/
+/third_party/slang/
+/third_party/SDL/
+/third_party/VulkanMemoryAllocator/
+
 # what running the engine leaves behind, under whichever project it was run
 # on. The console archive is a user file rather than a derived one, which is
 # why it stays in the project's root and out of the derived directory: cargo

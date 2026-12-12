@@ -1,9 +1,4 @@
-#include "engine.hpp"
+#include "engine/engine.hpp"
 
-namespace colby::engine {
-
-	int scaffold_version() {
-		return 0;
-	}
-
-} // namespace colby::engine
+// the engine crate's implementation lives in gpu.cpp, renderer.cpp and
+// shader.cpp; this translation unit keeps the aggregate include honest.

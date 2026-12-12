@@ -1,8 +1,6 @@
 #pragma once
 
-namespace colby::engine {
+// native vulkan drawing: one process gpu and one renderer per window.
 
-	/// returns zero while this crate is a port scaffold.
-	[[nodiscard]] int scaffold_version();
-
-} // namespace colby::engine
+#include "engine/gpu.hpp"
+#include "engine/renderer.hpp"

@@ -1,21 +1,22 @@
 add_library(colby_runtime STATIC runtime.cpp)
 add_library(colby::runtime ALIAS colby_runtime)
 
-target_include_directories(colby_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(colby_runtime PUBLIC "${CMAKE_SOURCE_DIR}/src")
 
 target_link_libraries(
 	colby_runtime
 	PUBLIC
-		colby_asset
-		colby_audio
-		colby_bake
 		colby_core
-		colby_editor
 		colby_engine
-		colby_net
-		colby_physics
-		colby_script
-		colby_ui
+	PRIVATE
+		SDL3::SDL3
+)
+
+target_compile_definitions(
+	colby_runtime
+	PRIVATE
+		COLBY_LOG_TARGET="colby_runtime"
+		"COLBY_SHADER_DIRECTORY=\"${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders\""
 )
 
 colby_configure_target(colby_runtime)

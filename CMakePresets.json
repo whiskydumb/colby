@@ -13,6 +13,8 @@
 			"binaryDir": "${sourceDir}/build",
 			"cacheVariables": {
 				"CMAKE_BUILD_TYPE": "Debug",
+				"CMAKE_C_COMPILER": "gcc",
+				"CMAKE_CXX_COMPILER": "g++",
 				"CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
 			}
 		},
@@ -33,6 +35,7 @@
 			"binaryDir": "${sourceDir}/build-clang-cl",
 			"cacheVariables": {
 				"CMAKE_BUILD_TYPE": "Debug",
+				"CMAKE_C_COMPILER": "clang-cl",
 				"CMAKE_CXX_COMPILER": "clang-cl",
 				"CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
 			}
