@@ -1,0 +1,67 @@
+colby golden-master manifest
+=============================
+
+frozen: 2026-12-12 05:55:42 UTC
+source commit: a3219cd46e95802ee4df47db11f83b6b2e2da3b4
+branch state: harvested on branch port before the src -> rust rename; no
+              repository source files had been modified for the port yet
+
+machine:
+  os: Microsoft Windows 11 Pro
+  cpu: AMD Ryzen 7 5700X 8-Core Processor
+  gpu: AMD Radeon RX 9060 XT
+  gpu driver in the --shot log: AMD proprietary driver 26.10.1 (LLPC)
+  render backend selected by wgpu: vulkan
+
+toolchain:
+  rustc 1.97.1 (8bab26f4f 2026-07-14)
+  cargo 1.97.1 (c980f4866 2026-06-30)
+  just 1.57.0
+
+commands used:
+  just hot-build
+  ./target/hot/colby.exe --project projects/blank --shot <tmp>/shot-blank.png
+  ./target/hot/colby.exe --project projects/blank --record <tmp>/record-blank.wav 90
+  cargo run --quiet --package colby -- --link 600
+  cargo run --quiet --package colby_assetc -- --project "projects/blank" --force
+
+files:
+  shot-blank.png
+    size: 3687468 bytes
+    sha256: ae57b84a4c69aa9c6cda290d617503943434eb78a37fb18353074ef2e63c4c83
+    format: PNG, 1280 x 720, 8-bit RGBA, non-interlaced
+    content: the blank frame; every pixel is rgba(0, 0, 0, 255)
+  record-blank.wav
+    size: 288044 bytes
+    sha256: d9b14a44fcfff5f2143d11f5efdf61bf04678eff463bda79720e62bbd58c764b
+    format: RIFF/WAVE, PCM, 16-bit stereo, 48000 Hz
+    content: digital silence; every sample is zero
+  link-stdout.txt
+    size: 6700 bytes
+    sha256: ed8e3abcb889fc51373cd8b48c92c3cc7202dc387ace60d4073b85c8758e2379
+    digest line: taken=210 baselines=2 appeared=10 asked=600 held=32
+                 agreed=true crooked=0 digest="1f547a69f0839f86"
+
+repeatability check at harvest time:
+  a second --shot produced the identical file, byte for byte.
+  a second --record produced the identical file, byte for byte.
+
+assets-blank/:
+  intentionally absent. the blank project has no assets/ directory, so the
+  asset compiler command exited 1 with:
+    colby-assetc: asset: projects/blank\assets is not a directory
+  no projects/blank/.colby tree was produced. richer compiled-asset fixtures
+  from a non-blank project are deferred deliberately.
+
+--profile performance reference:
+  intentionally not harvested. capturing it would cost another full optimized
+  workspace build under the measure profile, and that cost was deliberately
+  skipped for step zero. it remains required before the Rust purge.
+
+comparison contract:
+  these fixtures are frozen golden masters for the C++ port comparison harness.
+  PNG comparison is per-pixel delta <= 3/255 with fewer than 0.1% differing
+  pixels. WAV output, --link hashes, bake output, and compiled asset output
+  compare exactly. link-stdout.txt is the complete captured stdout; because
+  tracing lines carry timestamps, the stable comparison key is the digest and
+  the counters around it, not the timestamp prefixes.

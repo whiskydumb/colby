@@ -2,6 +2,19 @@
 /target
 **/*.rs.bk
 
+# cmake and ide output
+/build/
+/build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+CTestTestfile.cmake
+Testing/
+CMakeUserPresets.json
+.vs/
+*.user
+
 # what running the engine leaves behind, under whichever project it was run
 # on. The console archive is a user file rather than a derived one, which is
 # why it stays in the project's root and out of the derived directory: cargo
@@ -19,7 +32,7 @@ screenshots/
 /colby.wav
 
 # mounts of projects that live elsewhere, made by the runtime so that their
-# game crates are built in this workspace. @ref src/runtime/mount.rs. The one
+# game crates are built in this workspace. @ref rust/runtime/mount.rs. The one
 # project that lives here for good is the Blank fixture, which is also what
 # keeps the workspace's member glob matching something.
 /projects/*
@@ -50,3 +63,4 @@ rustc-ice-*
 
 # nix
 /result*
+port.txt

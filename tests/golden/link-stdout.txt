@@ -1,0 +1,52 @@
+2026-12-12T05:52:03.075230Z  INFO colby_runtime::net: a peer address=127.0.0.1:27015
+2026-12-12T05:52:03.075483Z  INFO colby_runtime::net: a peer address=127.0.0.1:40000
+2026-12-12T05:52:03.075765Z DEBUG colby_runtime::net: what appeared, described address=127.0.0.1:40000 bodies=4 joints=0 bytes=1417
+2026-12-12T05:52:03.075911Z DEBUG colby_runtime::net: what appeared, described address=127.0.0.1:40000 bodies=4 joints=0 bytes=1329
+2026-12-12T05:52:03.075973Z DEBUG colby_runtime::net: a peer described part of a world from=127.0.0.1:27015 bytes=1417
+2026-12-12T05:52:03.076074Z DEBUG colby_runtime::net: what appeared elsewhere is here from=127.0.0.1:27015 entities=0 bodies=0 joints=0 already=8 replaced=0
+2026-12-12T05:52:03.076394Z DEBUG colby_runtime::net: what appeared, described address=127.0.0.1:40000 bodies=1 joints=0 bytes=649
+2026-12-12T05:52:03.076442Z DEBUG colby_runtime::net: a peer described part of a world from=127.0.0.1:27015 bytes=1329
+2026-12-12T05:52:03.076483Z DEBUG colby_runtime::net: what appeared elsewhere is here from=127.0.0.1:27015 entities=0 bodies=0 joints=0 already=7 replaced=0
+2026-12-12T05:52:03.076587Z DEBUG colby_runtime::net: a peer described part of a world from=127.0.0.1:27015 bytes=649
+2026-12-12T05:52:03.076611Z DEBUG colby_runtime::net: what appeared elsewhere is here from=127.0.0.1:27015 entities=0 bodies=0 joints=0 already=1 replaced=0
+2026-12-12T05:52:03.077946Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:27015 text=host.tick 60
+2026-12-12T05:52:03.078657Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:40000 text=client.tick 90
+2026-12-12T05:52:03.079391Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:27015 text=host.tick 120
+2026-12-12T05:52:03.079819Z DEBUG colby_runtime::net: what appeared, described address=127.0.0.1:40000 bodies=1 joints=0 bytes=745
+2026-12-12T05:52:03.079992Z DEBUG colby_runtime::net: a peer described part of a world from=127.0.0.1:27015 bytes=745
+2026-12-12T05:52:03.080030Z DEBUG colby_runtime::net: what appeared elsewhere is here from=127.0.0.1:27015 entities=1 bodies=1 joints=0 already=0 replaced=1
+2026-12-12T05:52:03.080889Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:40000 text=client.tick 180
+2026-12-12T05:52:03.080910Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:27015 text=host.tick 180
+2026-12-12T05:52:03.081223Z DEBUG colby_runtime::net: what appeared, described address=127.0.0.1:40000 bodies=1 joints=0 bytes=745
+2026-12-12T05:52:03.081339Z DEBUG colby_runtime::net: a peer described part of a world from=127.0.0.1:27015 bytes=745
+2026-12-12T05:52:03.081379Z DEBUG colby_runtime::net: what appeared elsewhere is here from=127.0.0.1:27015 entities=1 bodies=1 joints=0 already=0 replaced=1
+2026-12-12T05:52:03.082449Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:27015 text=host.tick 240
+2026-12-12T05:52:03.083193Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:40000 text=client.tick 270
+2026-12-12T05:52:03.083502Z DEBUG colby_runtime::net: what appeared, described address=127.0.0.1:40000 bodies=1 joints=0 bytes=745
+2026-12-12T05:52:03.083593Z DEBUG colby_runtime::net: a peer described part of a world from=127.0.0.1:27015 bytes=745
+2026-12-12T05:52:03.083627Z DEBUG colby_runtime::net: what appeared elsewhere is here from=127.0.0.1:27015 entities=1 bodies=1 joints=0 already=0 replaced=1
+2026-12-12T05:52:03.084154Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:27015 text=host.tick 300
+2026-12-12T05:52:03.085465Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:40000 text=client.tick 360
+2026-12-12T05:52:03.085575Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:27015 text=host.tick 360
+2026-12-12T05:52:03.085977Z DEBUG colby_runtime::net: what appeared, described address=127.0.0.1:40000 bodies=1 joints=0 bytes=745
+2026-12-12T05:52:03.086121Z DEBUG colby_runtime::net: a peer described part of a world from=127.0.0.1:27015 bytes=745
+2026-12-12T05:52:03.086155Z DEBUG colby_runtime::net: what appeared elsewhere is here from=127.0.0.1:27015 entities=1 bodies=1 joints=0 already=0 replaced=1
+2026-12-12T05:52:03.087038Z DEBUG colby_runtime::net: what appeared, described address=127.0.0.1:40000 bodies=1 joints=0 bytes=745
+2026-12-12T05:52:03.087135Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:27015 text=host.tick 420
+2026-12-12T05:52:03.087147Z DEBUG colby_runtime::net: a peer described part of a world from=127.0.0.1:27015 bytes=745
+2026-12-12T05:52:03.087176Z DEBUG colby_runtime::net: what appeared elsewhere is here from=127.0.0.1:27015 entities=1 bodies=1 joints=0 already=0 replaced=1
+2026-12-12T05:52:03.087842Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:40000 text=client.tick 450
+2026-12-12T05:52:03.088584Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:27015 text=host.tick 480
+2026-12-12T05:52:03.089982Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:40000 text=client.tick 540
+2026-12-12T05:52:03.090039Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:27015 text=host.tick 540
+2026-12-12T05:52:03.090523Z DEBUG colby_runtime::net: what appeared, described address=127.0.0.1:40000 bodies=1 joints=0 bytes=745
+2026-12-12T05:52:03.090629Z DEBUG colby_runtime::net: a peer described part of a world from=127.0.0.1:27015 bytes=745
+2026-12-12T05:52:03.090663Z DEBUG colby_runtime::net: what appeared elsewhere is here from=127.0.0.1:27015 entities=1 bodies=1 joints=0 already=0 replaced=1
+2026-12-12T05:52:03.090873Z DEBUG colby_runtime::net: what appeared, described address=127.0.0.1:40000 bodies=1 joints=0 bytes=745
+2026-12-12T05:52:03.090957Z DEBUG colby_runtime::net: a peer described part of a world from=127.0.0.1:27015 bytes=745
+2026-12-12T05:52:03.090989Z DEBUG colby_runtime::net: what appeared elsewhere is here from=127.0.0.1:27015 entities=1 bodies=1 joints=0 already=0 replaced=1
+2026-12-12T05:52:03.091736Z  INFO colby_runtime::net: a command crossed from=127.0.0.1:27015 text=host.tick 600
+2026-12-12T05:52:03.094442Z  INFO colby_runtime::link: a wire that lies steps=600 lag=30ms jitter=10ms loss=0.10000000149011612 burst=3.0 duplicate=0.019999999552965164
+2026-12-12T05:52:03.094465Z  INFO colby_runtime::link: the host sent=719 delivered=618 ignored=28 acknowledged=629 lost=82 rtt_us=96659
+2026-12-12T05:52:03.094474Z  INFO colby_runtime::link: the client sent=720 delivered=631 ignored=18 acknowledged=615 lost=94 rtt_us=92103
+2026-12-12T05:52:03.094482Z  INFO colby_runtime::link: everything that had to arrive, arrived said=16 heard=16 nowhere=0 taken=210 baselines=2 appeared=10 asked=600 held=32 agreed=true crooked=0 digest="1f547a69f0839f86"

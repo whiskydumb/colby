@@ -27,7 +27,7 @@ hot_reload = ["colby_core/hot_reload"]
 # and reaching the engine three directories up. A project made from this one
 # keeps the line as it is.
 [dependencies]
-colby_core = { path = "../../../src/core" }
+colby_core = { path = "../../../rust/core" }
 
 [lints]
 workspace = true

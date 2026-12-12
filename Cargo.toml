@@ -6,15 +6,15 @@ resolver = "3"
 # differently and gets other symbol names - so a project from elsewhere is
 # mounted under `projects/<id>` by the runtime, and one made by the launcher
 # lives there to begin with. Git ignores the directory; a mounted project costs
-# the lock file one entry while it is mounted. @ref src/runtime/mount.rs.
-members = ["src/*", "projects/*/game"]
+# the lock file one entry while it is mounted. @ref rust/runtime/mount.rs.
+members = ["rust/*", "projects/*/game"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
 authors = ["whisky <me@whisky.sh>"]
-license = "MIT"
+license = "MPL-2.0"
 
 #
 # Dependencies
@@ -23,47 +23,47 @@ license = "MIT"
 # @note: the Blank fixture's game crate, and the one game the runtime can link
 # in statically: an optional dependency has to name one crate, and this is the
 # crate that is always in the tree. A shipped build of some other project is a
-# decision for later. @ref src/runtime/Cargo.toml.
+# decision for later. @ref rust/runtime/Cargo.toml.
 [workspace.dependencies.blank_game]
 path = "projects/blank/game"
 
 [workspace.dependencies.colby_asset]
-path = "src/asset"
+path = "rust/asset"
 
 [workspace.dependencies.colby_bake]
-path = "src/bake"
+path = "rust/bake"
 
 [workspace.dependencies.colby_audio]
-path = "src/audio"
+path = "rust/audio"
 
 [workspace.dependencies.colby_core]
-path = "src/core"
+path = "rust/core"
 
 [workspace.dependencies.colby_editor]
-path = "src/editor"
+path = "rust/editor"
 
 [workspace.dependencies.colby_engine]
-path = "src/engine"
+path = "rust/engine"
 
 [workspace.dependencies.colby_net]
-path = "src/net"
+path = "rust/net"
 
 [workspace.dependencies.colby_physics]
-path = "src/physics"
+path = "rust/physics"
 
 # @note: `default-features = false` here rather than in the one manifest that
 # depends on it, because cargo refuses to turn a workspace dependency's defaults
 # off at the point of inheritance. Which of the runtime's three features a
 # build has is the bin's decision, made in its own feature table.
 [workspace.dependencies.colby_runtime]
-path = "src/runtime"
+path = "rust/runtime"
 default-features = false
 
 [workspace.dependencies.colby_script]
-path = "src/script"
+path = "rust/script"
 
 [workspace.dependencies.colby_ui]
-path = "src/ui"
+path = "rust/ui"
 
 [workspace.dependencies.bytemuck]
 version = "1.25"
@@ -351,7 +351,7 @@ codegen-units = 1
 # Windows outright. So a measured frame is optimized within each crate and not
 # across them, which is the one way it is not the build anybody ships - and it
 # is the same trade `just hot` already makes to be able to load a module at
-# all. @ref src/runtime/profile.rs.
+# all. @ref rust/runtime/profile.rs.
 [profile.measure]
 inherits = "release"
 lto = false
