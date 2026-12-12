@@ -20,6 +20,11 @@ endif()
 add_library(
 	colby_core
 	SHARED
+		abi/cvar.cpp
+		abi/entity.cpp
+		abi/ident.cpp
+		abi/names.cpp
+		abi/record.cpp
 		error.cpp
 		half.cpp
 		log.cpp

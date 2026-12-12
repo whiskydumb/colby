@@ -2,6 +2,7 @@ colby_add_doctest(
 	colby_core_tests
 	colby::core
 	main.cpp
+	abi_tests.cpp
 	defer_tests.cpp
 	error_tests.cpp
 	half_tests.cpp
