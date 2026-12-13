@@ -13,6 +13,7 @@ target_link_libraries(
 	PRIVATE
 		SDL3::SDL3
 		colby_lodepng
+		colby_physics
 )
 
 target_compile_definitions(

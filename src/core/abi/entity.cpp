@@ -18,14 +18,7 @@ namespace colby::core::abi {
 	}
 
 	Mat4 Transform::matrix() const {
-		const Mat3 turned = glm::mat3_cast(rotation);
-		Mat3 scaled(1.0F);
-		scaled[0] = turned[0] * scale.x;
-		scaled[1] = turned[1] * scale.y;
-		scaled[2] = turned[2] * scale.z;
-		Mat4 out(scaled);
-		out[3] = Vec4(position, 1.0F);
-		return out;
+		return colby::core::detail::glam_mat4_from_scale_rotation_translation(scale, rotation, position);
 	}
 
 	namespace {

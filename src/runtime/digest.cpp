@@ -1,10 +1,13 @@
 #include "runtime/digest.hpp"
 
 #include "core/abi/world.hpp"
+#include "physics/simulation.hpp"
 #include "runtime/step.hpp"
 
 #include <bit>
 #include <cstring>
+#include <memory>
+#include <optional>
 
 namespace colby::runtime::digest {
 
@@ -29,6 +32,30 @@ namespace colby::runtime::digest {
 		void hash_float(std::uint64_t& hash, float value) {
 			const auto bits = std::bit_cast<std::uint32_t>(value);
 			hash_plain(hash, bits);
+		}
+
+		void hash_vec3(std::uint64_t& hash, const core::Vec3& value) {
+			hash_float(hash, value.x);
+			hash_float(hash, value.y);
+			hash_float(hash, value.z);
+		}
+
+		void hash_quat(std::uint64_t& hash, const core::Quat& value) {
+			hash_float(hash, value.x);
+			hash_float(hash, value.y);
+			hash_float(hash, value.z);
+			hash_float(hash, value.w);
+		}
+
+		void hash_transform(std::uint64_t& hash, const core::abi::Transform& transform) {
+			hash_vec3(hash, transform.position);
+			hash_quat(hash, transform.rotation);
+			hash_vec3(hash, transform.scale);
+		}
+
+		void hash_flag(std::uint64_t& hash, bool value) {
+			const std::uint8_t byte = value ? 1U : 0U;
+			hash_plain(hash, byte);
 		}
 
 		void apply(core::abi::Input& input, const Event& event) {
@@ -110,8 +137,51 @@ namespace colby::runtime::digest {
 		}
 	}
 
+	void hash_physics(std::uint64_t& hash, const core::abi::World& world) {
+		hash_float(hash, world.dt);
+		hash_vec3(hash, world.gravity);
+		hash_plain(hash, world.contacts);
+		hash_plain(hash, static_cast<std::uint64_t>(world.bodies.size()));
+
+		for (const auto [id, body] : world.bodies.iter()) {
+			hash_plain(hash, id.index());
+			hash_plain(hash, id.generation());
+			hash_plain(hash, static_cast<std::uint32_t>(body->kind));
+			hash_plain(hash, static_cast<std::uint32_t>(body->shape.kind));
+			hash_transform(hash, body->transform);
+			hash_vec3(hash, body->velocity);
+			hash_vec3(hash, body->angular);
+			hash_float(hash, body->mass);
+			hash_float(hash, body->restitution);
+			hash_float(hash, body->friction);
+			hash_flag(hash, body->sensor);
+			hash_flag(hash, body->sleeping);
+
+			const std::optional<core::abi::Transform> placed = world.entities.placed(body->entity);
+			hash_flag(hash, placed.has_value());
+			if (placed.has_value()) {
+				hash_transform(hash, *placed);
+			}
+		}
+	}
+
 	std::uint64_t run(std::uint64_t steps, const std::vector<Event>& events) {
+		// as in the windowed runtime: boxed before the world, installed once,
+		// and never moved while the world's query table can point at it.
+		std::unique_ptr<physics::Simulation> const simulation = std::make_unique<physics::Simulation>();
 		core::abi::World world;
+		world.install_physics(simulation->table());
+
+		// a falling dynamic body over a floor is part of the fixed transcript:
+		// broad/narrow phase, integration, contact solving, sleep and entity
+		// writeback all participate in every digest rather than in a side test.
+		world.bodies.spawn(core::abi::Body::create(core::abi::BodyKind::Static,
+												   core::abi::Shape::cuboid(core::Vec3(4.0F, 0.5F, 4.0F)),
+												   core::abi::Transform::at(core::Vec3(0.0F))));
+		const core::abi::EntityId entity =
+			world.entities.spawn_at(core::abi::Transform::at(core::Vec3(0.0F, 4.0F, 0.0F)));
+		static_cast<void>(world.attach_body(entity, core::abi::BodyKind::Dynamic, core::abi::Shape::UNIT));
+
 		core::abi::Input input;
 		const step::Slots slots;
 		std::uint64_t hash = FNV_OFFSET;
@@ -124,8 +194,9 @@ namespace colby::runtime::digest {
 			}
 
 			const float time = static_cast<float>(index + 1) * core::STEP_SECONDS;
-			step::run(world, slots, input, core::RATE_DEFAULT, time, false);
+			step::run(world, slots, *simulation, input, core::RATE_DEFAULT, time, false);
 			hash_input(hash, world.input);
+			hash_physics(hash, world);
 			hash_plain(hash, world.steps);
 		}
 

@@ -8,6 +8,7 @@
 #include "engine/engine.hpp"
 #include "engine/gpu.hpp"
 #include "engine/mesh_capture.hpp"
+#include "physics/simulation.hpp"
 #include "runtime/digest.hpp"
 #include "runtime/input.hpp"
 #include "runtime/step.hpp"
@@ -371,7 +372,11 @@ namespace colby::runtime {
 			}
 			std::unique_ptr<engine::Renderer> const renderer = std::move(*renderer_result);
 
+			// boxed before the world and never moved afterwards: the query table
+			// installed into the world holds this simulation's address.
+			std::unique_ptr<physics::Simulation> const simulation = std::make_unique<physics::Simulation>();
 			core::abi::World world;
+			world.install_physics(simulation->table());
 			install_console(world);
 			core::abi::Input input;
 			int pixel_width = 0;
@@ -476,7 +481,7 @@ namespace colby::runtime {
 				// length whatever a console said between them.
 				const core::Rate rate = clock.rate();
 				while (const auto time = clock.step()) {
-					step::run(world, slots, input, rate, *time, false);
+					step::run(world, slots, *simulation, input, rate, *time, false);
 				}
 
 				world.set_interpolation(clock.interpolation());

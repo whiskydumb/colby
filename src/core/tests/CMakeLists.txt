@@ -10,6 +10,7 @@ colby_add_doctest(
 	material_tests.cpp
 	mesh_tests.cpp
 	mesh_file_tests.cpp
+	physics_tests.cpp
 	texture_tests.cpp
 	defer_tests.cpp
 	error_tests.cpp

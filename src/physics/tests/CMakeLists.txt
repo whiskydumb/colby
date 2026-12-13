@@ -1,0 +1,12 @@
+colby_add_doctest(
+	colby_physics_tests
+	colby::physics
+	main.cpp
+	physics_tests.cpp
+	debug_tests.cpp
+	simulation_tests.cpp
+	solve_tests.cpp
+	buoyancy_tests.cpp
+	trace_tests.cpp
+	behavior_tests.cpp
+)

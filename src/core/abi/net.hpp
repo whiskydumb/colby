@@ -43,8 +43,40 @@ namespace colby::core::abi::net {
 			return index;
 		}
 
+		/// the peer at a slot, as the table that hands them out sees it.
+		[[nodiscard]] static constexpr PeerId at(std::uint32_t index, std::uint32_t generation) {
+			return PeerId{index, generation};
+		}
+
 		[[nodiscard]] bool operator==(const PeerId&) const = default;
 	};
+
+	/// what part this process plays in one thing, worked out from two peers
+	/// rather than stored anywhere.
+	enum class Role : std::uint32_t {
+		/// this process is told where it went.
+		SimulatedProxy = 0,
+		/// this process works out where it goes and expects to be corrected.
+		AutonomousProxy = 1,
+		/// this process decides where it goes, and everybody else is told.
+		Authority = 2,
+	};
+
+	/// whether a thing in this role is worked out here rather than reported here.
+	[[nodiscard]] constexpr bool role_local(Role role) {
+		return role == Role::AutonomousProxy || role == Role::Authority;
+	}
+
+	/// the part one peer plays in a thing another peer owns.
+	[[nodiscard]] constexpr Role role_of(PeerId peer, PeerId owner) {
+		if (peer.is_host()) {
+			return Role::Authority;
+		}
+		if (peer.is_some() && peer == owner) {
+			return Role::AutonomousProxy;
+		}
+		return Role::SimulatedProxy;
+	}
 
 	/// a ray from a point, along a direction.
 	struct Aim {

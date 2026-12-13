@@ -24,13 +24,16 @@ add_library(
 		abi/camera.cpp
 		abi/console.cpp
 		abi/cvar.cpp
+		abi/debug.cpp
 		abi/entity.cpp
 		abi/input.cpp
 		abi/ident.cpp
+		abi/joint.cpp
 		abi/material.cpp
 		abi/mesh.cpp
 		abi/mesh_file.cpp
 		abi/names.cpp
+		abi/physics.cpp
 		abi/record.cpp
 		abi/texture.cpp
 		abi/world.cpp

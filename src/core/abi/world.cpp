@@ -29,4 +29,65 @@ namespace colby::core::abi {
 		}
 	}
 
+	void World::install_physics(Physics physics) {
+		physics_ = physics;
+	}
+
+	TraceResult World::trace_ray(const TraceInfo& info) const {
+		return physics_.cast_ray(bodies, info);
+	}
+
+	TraceResult World::trace_box(const TraceInfo& info) const {
+		return physics_.cast_shape(bodies, info);
+	}
+
+	JointId World::join(Joint joint) {
+		const auto turned = [this](BodyId id) {
+			const Body* body = bodies.get(id);
+			return body == nullptr ? Quat(1.0F, 0.0F, 0.0F, 0.0F) : body->transform.rotation;
+		};
+
+		joint.rest = colby::core::detail::glam_quat_mul(turned(joint.second),
+														colby::core::detail::glam_quat_inverse(turned(joint.first)));
+		return joints.spawn(joint);
+	}
+
+	BodyId World::attach_body(EntityId entity, BodyKind kind, const Shape& shape) {
+		// where the entity is in the world, whatever it hangs off: a body is a
+		// world-space thing.
+		const std::optional<Transform> transform = entities.placed(entity);
+		if (!transform.has_value()) {
+			return BodyId::NONE;
+		}
+
+		return bodies.spawn(Body::create(kind, shape, *transform).driving(entity));
+	}
+
+	bool World::apply_impulse(BodyId id, const Vec3& impulse, const Vec3& at) {
+		if (dt <= 0.0F) {
+			return false;
+		}
+
+		return bodies.apply_force_at(id, impulse / dt, at);
+	}
+
+	bool World::teleport_body(BodyId id, const Transform& transform) {
+		Body* body = bodies.get_mut(id);
+		if (body == nullptr) {
+			return false;
+		}
+
+		body->transform = transform;
+		const EntityId entity = body->entity;
+
+		// as a place in the world, whatever the entity hangs off: a body's
+		// transform is the world's, and the entity takes it as its place inside
+		// its parent.
+		if (entities.set_placed(entity, transform)) {
+			entities.snap(entity);
+		}
+
+		return true;
+	}
+
 } // namespace colby::core::abi

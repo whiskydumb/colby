@@ -1,15 +1,19 @@
 #pragma once
 
 // the shared state a step acts on. this is the portion of rust's World the
-// step loop already needs; asset, physics, script, ui and gameplay arenas are
-// deferred with their owning steps and are documented in port.txt.
+// ported abi needs; asset, script, ui and gameplay arenas are deferred with
+// their owning steps and are documented in port.txt.
 
 #include "core/abi/camera.hpp"
 #include "core/abi/console.hpp"
 #include "core/abi/cvar.hpp"
+#include "core/abi/debug.hpp"
 #include "core/abi/entity.hpp"
 #include "core/abi/input.hpp"
+#include "core/abi/joint.hpp"
+#include "core/abi/mesh.hpp"
 #include "core/abi/net.hpp"
+#include "core/abi/physics.hpp"
 #include "core/api.hpp"
 #include "core/time.hpp"
 
@@ -25,10 +29,10 @@ namespace colby::core::abi {
 		float dt = STEP_SECONDS;
 		std::uint64_t steps = 0;
 		std::uint32_t reloads = 0;
-		float aspect = 1.0F;
 		bool editing = false;
 		net::PeerId peer = net::PeerId::HOST;
 		net::Aim aim = net::Aim::NONE;
+		float aspect = 1.0F;
 		Input input;
 		std::vector<console::Asked> asked;
 		Camera camera = Camera::DEFAULT;
@@ -37,8 +41,13 @@ namespace colby::core::abi {
 		Vec3 ambient{0.25F};
 		Vec3 gravity{0.0F, -9.81F, 0.0F};
 		bool quit = false;
+		std::uint32_t contacts = 0;
 		std::uint32_t owed_steps = 0;
 		Entities entities;
+		Joints joints;
+		Bodies bodies;
+		Meshes meshes;
+		debug::Debug debug;
 		cvar::Cvars cvars;
 
 		/// the ray this screen is pointing along, with an outside/unknown
@@ -76,7 +85,30 @@ namespace colby::core::abi {
 			return entities.blended(id, interpolation_);
 		}
 
+		/// hands the world the queries a solver can answer. the host calls this
+		/// once at startup; the pointers inside are the host's.
+		COLBY_CORE_API void install_physics(Physics physics);
+
+		/// traces a ray through the world.
+		[[nodiscard]] COLBY_CORE_API TraceResult trace_ray(const TraceInfo& info) const;
+
+		/// sweeps an axis-aligned box through the world.
+		[[nodiscard]] COLBY_CORE_API TraceResult trace_box(const TraceInfo& info) const;
+
+		/// creates a joint, remembering how the two bodies are turned right now.
+		COLBY_CORE_API JointId join(Joint joint);
+
+		/// creates a body that drives an entity, starting where the entity is.
+		COLBY_CORE_API BodyId attach_body(EntityId entity, BodyKind kind, const Shape& shape);
+
+		/// hits a body once, rather than pushing on it for a step.
+		COLBY_CORE_API bool apply_impulse(BodyId id, const Vec3& impulse, const Vec3& at);
+
+		/// moves a body and declares that it cut rather than traveled.
+		COLBY_CORE_API bool teleport_body(BodyId id, const Transform& transform);
+
 	private:
+		Physics physics_;
 		Camera camera_previous_ = Camera::DEFAULT;
 		bool camera_snap_ = false;
 		float interpolation_ = 1.0F;

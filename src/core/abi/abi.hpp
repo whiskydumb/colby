@@ -5,6 +5,7 @@
 #include "core/abi/camera.hpp"
 #include "core/abi/console.hpp"
 #include "core/abi/cvar.hpp"
+#include "core/abi/debug.hpp"
 #include "core/abi/decal.hpp"
 #include "core/abi/entity.hpp"
 #include "core/abi/field.hpp"
@@ -25,4 +26,5 @@
 #include "core/abi/strew.hpp"
 #include "core/abi/terrain.hpp"
 #include "core/abi/texture.hpp"
+#include "core/abi/water.hpp"
 #include "core/abi/world.hpp"

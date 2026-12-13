@@ -123,11 +123,13 @@ namespace colby::core::abi {
 		static_assert(std::is_standard_layout_v<T>, "a record's offsets must mean the same thing everywhere");
 
 		/// its name and its fields, without the type it is declared over.
-		[[nodiscard]] constexpr struct Shape shape() const;
+		[[nodiscard]] constexpr struct RecordShape shape() const;
 	};
 
 	/// a record's name and its fields: what a reader that never holds one needs.
-	struct Shape {
+	/// named RecordShape rather than rust's record::Shape because the flat abi
+	/// namespace also carries physics::Shape.
+	struct RecordShape {
 		/// what the record is called.
 		const char* name;
 
@@ -136,8 +138,8 @@ namespace colby::core::abi {
 	};
 
 	template <class T>
-	[[nodiscard]] constexpr Shape Record<T>::shape() const {
-		return Shape{name, rows};
+	[[nodiscard]] constexpr RecordShape Record<T>::shape() const {
+		return RecordShape{name, rows};
 	}
 
 	namespace detail {

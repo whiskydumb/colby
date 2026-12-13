@@ -1,5 +1,7 @@
 #include "runtime/step.hpp"
 
+#include "physics/simulation.hpp"
+
 #include <algorithm>
 
 #include <cstdint>
@@ -38,8 +40,8 @@ namespace colby::runtime::step {
 		}
 	}
 
-	void run(core::abi::World& world, const Slots& slots, core::abi::Input& input, core::Rate rate, float time,
-			 bool editing) {
+	void run(core::abi::World& world, const Slots& slots, physics::Simulation& simulation, core::abi::Input& input,
+			 core::Rate rate, float time, bool editing) {
 		// the present becomes the past before the game touches anything.
 		world.advance();
 
@@ -49,8 +51,9 @@ namespace colby::runtime::step {
 		world.editing = editing;
 
 		// debug geometry and playheads are outside the edit guard: time goes
-		// on while a world is being edited.
-		call(slots.debug_begin_step, world, time);
+		// on while a world is being edited. the sweep is at the top because
+		// frames drawn before the next step still need this step's marks.
+		world.debug.begin_step(time);
 		call(slots.audio_advance, world, world.dt);
 
 		// hand the accumulated input over, then clear the parts that describe
@@ -69,7 +72,7 @@ namespace colby::runtime::step {
 
 		if (!editing) {
 			call(slots.net_arrive, world);
-			call(slots.simulation_step, world);
+			simulation.step(world);
 			call(slots.sparks_step, world);
 			call(slots.game_update, world);
 			call(slots.scripts_gameplay, world);
@@ -80,7 +83,7 @@ namespace colby::runtime::step {
 
 		world.settle();
 		call(slots.ui_end_step, world);
-		call(slots.physics_end_step, world);
+		world.bodies.end_step();
 		call(slots.audio_publish, world);
 	}
 
