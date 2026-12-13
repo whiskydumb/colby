@@ -18,6 +18,7 @@ add_library(
 		engine.cpp
 		gpu.cpp
 		renderer.cpp
+		mesh_capture.cpp
 		shader.cpp
 		vma.cpp
 )
@@ -46,3 +47,6 @@ set_target_properties(colby_engine PROPERTIES PREFIX "")
 colby_configure_target(colby_engine)
 
 add_slang_shader(colby_engine shaders/triangle.slang)
+add_slang_shader(colby_engine shaders/mesh_scene.slang)
+
+add_subdirectory(tests)

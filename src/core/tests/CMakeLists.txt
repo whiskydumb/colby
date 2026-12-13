@@ -6,6 +6,7 @@ colby_add_doctest(
 	camera_tests.cpp
 	material_tests.cpp
 	mesh_tests.cpp
+	mesh_file_tests.cpp
 	texture_tests.cpp
 	defer_tests.cpp
 	error_tests.cpp
@@ -16,7 +17,7 @@ colby_add_doctest(
 	time_tests.cpp
 )
 
-target_compile_definitions(colby_core_tests PRIVATE COLBY_LOG_TARGET="colby_core")
+target_compile_definitions(colby_core_tests PRIVATE COLBY_LOG_TARGET="colby_core" "COLBY_TEST_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 
 # the logger reads COLBY_LOG once per process; pin it so the ported tests do
 # not depend on the shell they were started from.

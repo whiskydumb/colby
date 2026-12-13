@@ -71,3 +71,7 @@ rustc-ice-*
 
 # nix
 /result*
+
+# step-four mesh diff artifacts
+/mesh_scene_actual.png
+/mesh_scene_diff.png

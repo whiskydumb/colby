@@ -27,6 +27,7 @@ add_library(
 		abi/ident.cpp
 		abi/material.cpp
 		abi/mesh.cpp
+		abi/mesh_file.cpp
 		abi/names.cpp
 		abi/record.cpp
 		abi/texture.cpp

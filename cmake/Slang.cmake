@@ -74,6 +74,7 @@ function(add_slang_shader target source)
 		COMMAND
 			"${COLBY_SLANGC_EXECUTABLE}" "${colby_shader_source}"
 			-target spirv
+			-matrix-layout-column-major
 			-capability spirv_1_5
 			-depfile "${colby_shader_depfile}"
 			-o "${colby_shader_output}"

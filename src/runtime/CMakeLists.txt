@@ -1,3 +1,5 @@
+add_library(colby_lodepng STATIC "${CMAKE_SOURCE_DIR}/third_party/lodepng/lodepng.cpp")
+target_include_directories(colby_lodepng PUBLIC "${CMAKE_SOURCE_DIR}/third_party/lodepng")
 add_library(colby_runtime STATIC runtime.cpp)
 add_library(colby::runtime ALIAS colby_runtime)
 
@@ -10,6 +12,7 @@ target_link_libraries(
 		colby_engine
 	PRIVATE
 		SDL3::SDL3
+		colby_lodepng
 )
 
 target_compile_definitions(

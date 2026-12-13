@@ -12,11 +12,15 @@ colby_configure_target(colby)
 
 add_test(NAME colby_smoke COMMAND colby --frames 60)
 add_test(NAME colby_resize_stress COMMAND colby --frames 90 --resize-stress)
+add_test(NAME colby_mesh_diff COMMAND colby --mesh-diff)
 
 set_tests_properties(
 	colby_smoke
 	colby_resize_stress
+	colby_mesh_diff
 	PROPERTIES
 		TIMEOUT 30
 		ENVIRONMENT "COLBY_LOG=info,colby=debug"
 )
+
+set_tests_properties(colby_mesh_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

@@ -15,7 +15,7 @@ function(colby_configure_target target)
 	endif()
 
 	if(colby_msvc_frontend)
-		target_compile_options("${target}" PRIVATE /W4 /permissive- /fp:precise)
+		target_compile_options("${target}" PRIVATE /W4 /permissive- /fp:precise /EHsc)
 
 		if(COLBY_WARNINGS_AS_ERRORS)
 			target_compile_options("${target}" PRIVATE /WX)
