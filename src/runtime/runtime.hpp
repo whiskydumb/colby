@@ -11,9 +11,10 @@ namespace colby::runtime {
 
 	/// runs the window loop described by the command line.
 	///
-	/// step 3 knows only three arguments: `--frames N` for a bounded smoke run,
-	/// `--resize-stress` for programmatic swapchain recreation coverage, and
-	/// otherwise the window runs until close or Escape.
+	/// `--frames N` is a bounded windowed smoke run, `--resize-stress`
+	/// exercises swapchain recreation, `--mesh-diff` keeps the offline mesh
+	/// control, and `--steps N` runs the deterministic input digest without a
+	/// window or GPU. otherwise the window runs until close or Escape.
 	///
 	/// @param arguments - command line words without the executable name
 	/// @return ok after a clean shutdown, or the first failure

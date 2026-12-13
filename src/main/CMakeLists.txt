@@ -13,11 +13,13 @@ colby_configure_target(colby)
 add_test(NAME colby_smoke COMMAND colby --frames 60)
 add_test(NAME colby_resize_stress COMMAND colby --frames 90 --resize-stress)
 add_test(NAME colby_mesh_diff COMMAND colby --mesh-diff)
+add_test(NAME colby_steps_digest COMMAND colby --steps 120)
 
 set_tests_properties(
 	colby_smoke
 	colby_resize_stress
 	colby_mesh_diff
+	colby_steps_digest
 	PROPERTIES
 		TIMEOUT 30
 		ENVIRONMENT "COLBY_LOG=info,colby=debug"

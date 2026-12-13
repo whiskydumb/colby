@@ -199,17 +199,65 @@ namespace colby::engine {
 			return extent;
 		}
 
+		constexpr std::uint32_t CAMERA_PROOF_VERTEX_COUNT = 420;
+
+		void push_triangle(std::vector<Vertex>& vertices, const Vertex& a, const Vertex& b, const Vertex& c) {
+			vertices.push_back(a);
+			vertices.push_back(b);
+			vertices.push_back(c);
+		}
+
+		void push_quad(std::vector<Vertex>& vertices, const std::array<float, 3>& a, const std::array<float, 3>& b,
+					   const std::array<float, 3>& c, const std::array<float, 3>& d,
+					   const std::array<float, 3>& color) {
+			push_triangle(vertices, {.position = a, .color = color}, {.position = b, .color = color},
+						  {.position = c, .color = color});
+			push_triangle(vertices, {.position = a, .color = color}, {.position = c, .color = color},
+						  {.position = d, .color = color});
+		}
+
+		[[nodiscard]] std::vector<Vertex> camera_proof_vertices() {
+			std::vector<Vertex> vertices;
+			vertices.reserve(CAMERA_PROOF_VERTEX_COUNT);
+
+			// a checkerboard floor: coplanar tiles never need depth testing to
+			// read as ground, and perspective across them makes camera motion visible.
+			for (int x = 0; x < 8; ++x) {
+				for (int z = 0; z < 8; ++z) {
+					const float x0 = static_cast<float>(x) - 4.0F;
+					const float z0 = static_cast<float>(z) - 4.0F;
+					const float x1 = x0 + 1.0F;
+					const float z1 = z0 + 1.0F;
+					const bool even = (x + z) % 2 == 0;
+					const std::array<float, 3> color =
+						even ? std::array<float, 3>{0.18F, 0.19F, 0.22F} : std::array<float, 3>{0.34F, 0.36F, 0.40F};
+					push_quad(vertices, {x0, -0.51F, z0}, {x1, -0.51F, z0}, {x1, -0.51F, z1}, {x0, -0.51F, z1}, color);
+				}
+			}
+
+			// one cube standing on the floor, each face a different color.
+			constexpr float L = -0.5F;
+			constexpr float H = 0.5F;
+			push_quad(vertices, {L, L, H}, {H, L, H}, {H, H, H}, {L, H, H}, {0.85F, 0.18F, 0.12F});
+			push_quad(vertices, {H, L, L}, {L, L, L}, {L, H, L}, {H, H, L}, {0.12F, 0.45F, 0.85F});
+			push_quad(vertices, {H, L, H}, {H, L, L}, {H, H, L}, {H, H, H}, {0.15F, 0.72F, 0.25F});
+			push_quad(vertices, {L, L, L}, {L, L, H}, {L, H, H}, {L, H, L}, {0.85F, 0.65F, 0.10F});
+			push_quad(vertices, {L, H, H}, {H, H, H}, {H, H, L}, {L, H, L}, {0.65F, 0.20F, 0.85F});
+			push_quad(vertices, {L, L, L}, {H, L, L}, {H, L, H}, {L, L, H}, {0.15F, 0.75F, 0.75F});
+
+			return vertices;
+		}
+
 		[[nodiscard]] core::Result<VmaBuffer> create_vertex_buffer(VmaAllocator allocator) {
-			const std::array vertices{
-				Vertex{.position = {0.0F, -0.65F, 0.0F}, .color = {1.0F, 0.08F, 0.08F}},
-				Vertex{.position = {0.65F, 0.65F, 0.0F}, .color = {0.1F, 1.0F, 0.1F}},
-				Vertex{.position = {-0.65F, 0.65F, 0.0F}, .color = {0.1F, 0.2F, 1.0F}},
-			};
-			constexpr VkDeviceSize BYTES = sizeof(vertices);
+			const std::vector<Vertex> vertices = camera_proof_vertices();
+			if (vertices.size() != CAMERA_PROOF_VERTEX_COUNT) {
+				return std::unexpected(core::Error::graphics("the camera-proof vertex count changed"));
+			}
+			const auto bytes = static_cast<VkDeviceSize>(vertices.size() * sizeof(Vertex));
 
 			VkBufferCreateInfo buffer_info{};
 			buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-			buffer_info.size = BYTES;
+			buffer_info.size = bytes;
 			buffer_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
 			buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
@@ -225,7 +273,7 @@ namespace colby::engine {
 			if (const VkResult result = vmaCreateBuffer(allocator, &buffer_info, &allocation_create, &buffer,
 														&allocation, &allocation_info);
 				result != VK_SUCCESS) {
-				return std::unexpected(detail::vk_error("creating the triangle vertex buffer", result));
+				return std::unexpected(detail::vk_error("creating the camera-proof vertex buffer", result));
 			}
 
 			VmaBuffer owned(allocator, buffer, allocation);
@@ -233,9 +281,9 @@ namespace colby::engine {
 				return std::unexpected(core::Error::graphics("vma did not return mapped vertex buffer memory"));
 			}
 
-			std::memcpy(allocation_info.pMappedData, vertices.data(), BYTES);
-			if (const VkResult result = vmaFlushAllocation(allocator, allocation, 0, BYTES); result != VK_SUCCESS) {
-				return std::unexpected(detail::vk_error("flushing the triangle vertex buffer", result));
+			std::memcpy(allocation_info.pMappedData, vertices.data(), bytes);
+			if (const VkResult result = vmaFlushAllocation(allocator, allocation, 0, bytes); result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("flushing the camera-proof vertex buffer", result));
 			}
 
 			return owned;
@@ -344,8 +392,15 @@ namespace colby::engine {
 			dynamic.dynamicStateCount = static_cast<std::uint32_t>(dynamic_states.size());
 			dynamic.pDynamicStates = dynamic_states.data();
 
+			VkPushConstantRange camera_range{};
+			camera_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+			camera_range.offset = 0;
+			camera_range.size = sizeof(core::Mat4);
+
 			VkPipelineLayoutCreateInfo layout_info{};
 			layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+			layout_info.pushConstantRangeCount = 1;
+			layout_info.pPushConstantRanges = &camera_range;
 
 			VkPipelineLayout raw_layout = VK_NULL_HANDLE;
 			if (const VkResult result = vkCreatePipelineLayout(device, &layout_info, nullptr, &raw_layout);
@@ -655,7 +710,8 @@ namespace colby::engine {
 			return {};
 		}
 
-		[[nodiscard]] core::Result<> record_frame(Renderer::Impl& impl, Frame const& frame, std::uint32_t image_index) {
+		[[nodiscard]] core::Result<> record_frame(Renderer::Impl& impl, Frame const& frame, std::uint32_t image_index,
+												  const core::Mat4& view_projection) {
 			if (const VkResult result = vkResetCommandBuffer(frame.command_buffer, 0); result != VK_SUCCESS) {
 				return std::unexpected(detail::vk_error("resetting a frame command buffer", result));
 			}
@@ -708,9 +764,9 @@ namespace colby::engine {
 
 			VkViewport viewport{};
 			viewport.x = 0.0F;
-			viewport.y = 0.0F;
+			viewport.y = static_cast<float>(impl.extent.height);
 			viewport.width = static_cast<float>(impl.extent.width);
-			viewport.height = static_cast<float>(impl.extent.height);
+			viewport.height = -static_cast<float>(impl.extent.height);
 			viewport.minDepth = 0.0F;
 			viewport.maxDepth = 1.0F;
 			vkCmdSetViewport(frame.command_buffer, 0, 1, &viewport);
@@ -721,10 +777,12 @@ namespace colby::engine {
 			vkCmdSetScissor(frame.command_buffer, 0, 1, &scissor);
 
 			vkCmdBindPipeline(frame.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline.get());
+			vkCmdPushConstants(frame.command_buffer, impl.pipeline_layout.get(), VK_SHADER_STAGE_VERTEX_BIT, 0,
+							   sizeof(core::Mat4), &view_projection);
 			VkBuffer vertex_buffer = impl.vertex_buffer.get();
 			constexpr VkDeviceSize offset = 0;
 			vkCmdBindVertexBuffers(frame.command_buffer, 0, 1, &vertex_buffer, &offset);
-			vkCmdDraw(frame.command_buffer, 3, 1, 0, 0);
+			vkCmdDraw(frame.command_buffer, CAMERA_PROOF_VERTEX_COUNT, 1, 0, 0);
 
 			vkCmdEndRendering(frame.command_buffer);
 
@@ -845,7 +903,7 @@ namespace colby::engine {
 		impl_->resize_pending = true;
 	}
 
-	core::Result<> Renderer::render() {
+	core::Result<> Renderer::render(const core::Mat4& view_projection) {
 		Impl& impl = *impl_;
 
 		if (impl.minimized) {
@@ -895,7 +953,7 @@ namespace colby::engine {
 			return std::unexpected(detail::vk_error("resetting a frame fence", result));
 		}
 
-		if (const auto result = record_frame(impl, frame, image_index); !result) {
+		if (const auto result = record_frame(impl, frame, image_index, view_projection); !result) {
 			return std::unexpected(result.error());
 		}
 

@@ -22,8 +22,10 @@ add_library(
 	colby_core
 	SHARED
 		abi/camera.cpp
+		abi/console.cpp
 		abi/cvar.cpp
 		abi/entity.cpp
+		abi/input.cpp
 		abi/ident.cpp
 		abi/material.cpp
 		abi/mesh.cpp
@@ -31,6 +33,7 @@ add_library(
 		abi/names.cpp
 		abi/record.cpp
 		abi/texture.cpp
+		abi/world.cpp
 		error.cpp
 		half.cpp
 		log.cpp

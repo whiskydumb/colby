@@ -4,6 +4,9 @@ colby_add_doctest(
 	main.cpp
 	abi_tests.cpp
 	camera_tests.cpp
+	console_tests.cpp
+	cvar_tests.cpp
+	input_tests.cpp
 	material_tests.cpp
 	mesh_tests.cpp
 	mesh_file_tests.cpp

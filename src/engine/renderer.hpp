@@ -7,6 +7,7 @@
 // grow beside this file without making the window own the device.
 
 #include "core/error.hpp"
+#include "core/math.hpp"
 #include "engine/api.hpp"
 
 #include <cstdint>
@@ -55,12 +56,12 @@ namespace colby::engine {
 		/// window and surface sizes disagree inside that frame.
 		void resize(std::uint32_t width, std::uint32_t height);
 
-		/// acquires, draws one triangle frame and presents it.
+		/// acquires, draws the camera-proof scene and presents it.
 		///
 		/// a minimized or zero-sized window is a skipped frame, not an error.
 		/// out-of-date and suboptimal swapchains are recreated outside the
 		/// acquire-present critical section.
-		[[nodiscard]] core::Result<> render();
+		[[nodiscard]] core::Result<> render(const core::Mat4& view_projection);
 
 		/// the current swapchain size in physical pixels, or zero while minimized.
 		[[nodiscard]] std::pair<std::uint32_t, std::uint32_t> size() const;
