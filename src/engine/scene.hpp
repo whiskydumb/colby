@@ -30,6 +30,8 @@ namespace colby::engine {
 		core::abi::Transform transform;
 		/// whether the frame leaves it out.
 		bool hidden = false;
+		/// what it shines, when it shines anything.
+		core::abi::Light light = core::abi::Light::NONE;
 	};
 
 	/// the small world the ported scene pass draws.
@@ -47,6 +49,8 @@ namespace colby::engine {
 		core::Vec3 clear{0.0F};
 		core::Vec3 light{0.0F, -1.0F, 0.0F};
 		core::Vec3 ambient{0.0F};
+		/// whether the four directional cascade maps are drawn and sampled.
+		bool shadows = false;
 	};
 
 	/// a synchronous renderer of the scene's own pass.
@@ -56,10 +60,12 @@ namespace colby::engine {
 		///
 		/// @param gpu - the device to build against
 		/// @param shader_path - the offline-compiled scene shader module
+		/// @param shadow_shader_path - the offline-compiled shadow shader module
 		/// @param width - the picture's width in texels
 		/// @param height - the picture's height in texels
 		[[nodiscard]] static core::Result<std::unique_ptr<SceneRenderer>>
-		create(Gpu& gpu, const std::filesystem::path& shader_path, std::uint32_t width, std::uint32_t height);
+		create(Gpu& gpu, const std::filesystem::path& shader_path, const std::filesystem::path& shadow_shader_path,
+			   std::uint32_t width, std::uint32_t height);
 
 		SceneRenderer(const SceneRenderer&) = delete;
 		SceneRenderer(SceneRenderer&&) = delete;

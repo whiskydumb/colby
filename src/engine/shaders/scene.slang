@@ -127,6 +127,7 @@ StructuredBuffer<float4x4> joints;
 
 static const uint MAX_LAMPS = 32u;
 static const uint MAX_DECALS = 32u;
+static const uint MAX_LOCAL_TILES = 16u;
 static const uint UNDECALED = 1u;
 static const uint UNLIT = 1u;
 static const uint OCCLUSION_UV2 = 2u;
@@ -371,10 +372,72 @@ float lamp_falloff(float distance_square, float range_square) {
 	return smoothed * smoothed / max(distance_square, 0.0001);
 }
 
-// how much of one lamp's light reaches a point: all of it, in this slice,
-// because nothing draws into the maps and the uniform says so.
+// where a point lands in one shadow map, and how far along its depth. one
+// shape serves the sun's cascades and a lamp's tiles, as it does in the wgsl.
+struct Landing {
+	uint tile;
+	float2 uv;
+	float depth;
+	bool inside;
+};
+
+// which of a lamp's maps a point falls in, and where. a cone uses its one map;
+// a point picks the face the largest component of the direction names, in
+// +x -x +y -y +z -z order.
+Landing lamp_landing(Lamp lamp, float3 at) {
+	uint count = uint(max(lamp.shadow.y, 0.0));
+	uint first = uint(max(lamp.shadow.x, 0.0));
+	Landing outside = {0u, float2(0.0, 0.0), 0.0, false};
+
+	uint face = 0u;
+	if (count > 1u) {
+		float3 away = at - lamp.position_range.xyz;
+		float3 size = abs(away);
+
+		if (size.x >= size.y && size.x >= size.z) {
+			face = away.x > 0.0 ? 0u : 1u;
+		} else if (size.y >= size.z) {
+			face = away.y > 0.0 ? 2u : 3u;
+		} else {
+			face = away.z > 0.0 ? 4u : 5u;
+		}
+	}
+
+	uint index = min(first + face, MAX_LOCAL_TILES - 1u);
+	float4 clip = mul(globals.lamp_views[index], float4(at, 1.0));
+
+	if (clip.w <= 0.0) {
+		return outside;
+	}
+
+	float3 ndc = clip.xyz / clip.w;
+	if (ndc.z <= 0.0 || ndc.z >= 1.0) {
+		return outside;
+	}
+
+	// clip space counts y upwards and a texture counts it down.
+	float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+	Landing landed = {index, uv, ndc.z, true};
+	return landed;
+}
+
+// how much of one lamp's light reaches a point: one is lit, zero is in shadow.
+// the pushed point, not the plain one, picks the face, exactly as the wgsl.
 float lamp_shadowing(Lamp lamp, float3 world_position, float3 normal, float lean) {
-	return 1.0;
+	uint count = uint(max(lamp.shadow.y, 0.0));
+	if (globals.shadow.z < 0.5 || count == 0u) {
+		return 1.0;
+	}
+
+	float reach = length(world_position - lamp.position_range.xyz);
+	float push = lamp.shadow.z * reach * lerp(2.0, 4.0, clamp(lean, 0.0, 1.0));
+	Landing landed = lamp_landing(lamp, world_position + normal * push);
+
+	if (!landed.inside) {
+		return 1.0;
+	}
+
+	return gather(globals.lamp_tiles[landed.tile], landed.uv, landed.depth);
 }
 
 // everything the local lights add at one point. the array is walked whole and
@@ -425,11 +488,62 @@ float3 lamps_at(
 	return total;
 }
 
-// how much of the sun's light reaches a point: all of it, because the shadow
-// word of the uniform is nought and the arithmetic folds here exactly as the
-// rust shader's does.
+float cascade_texel(int slice) {
+	if (slice == 3) { return globals.cascade_texels.w; }
+	if (slice == 2) { return globals.cascade_texels.z; }
+	if (slice == 1) { return globals.cascade_texels.y; }
+
+	return globals.cascade_texels.x;
+}
+
+// where a point lands in one cascade's map, and how far along its depth.
+Landing cascade_landing(float3 at, int slice) {
+	float4 clip = mul(globals.light_view_projection[slice], float4(at, 1.0));
+	float3 ndc = clip.xyz / clip.w;
+
+	if (ndc.z <= 0.0 || ndc.z >= 1.0) {
+		Landing empty = {0u, float2(0.0, 0.0), 0.0, false};
+		return empty;
+	}
+
+	// clip space counts y upwards and a texture counts it down.
+	float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+	Landing landed = {uint(slice), uv, ndc.z, true};
+	return landed;
+}
+
+// how much of one map's light reaches a point already projected into it.
+float gather(Tile tile, float2 at, float depth) {
+	float step = globals.shadow.x;
+	int layer = int(tile.place.w);
+	float lit = 0.0;
+
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			float2 offset = float2(float(x), float(y)) * step;
+			float2 uv = clamp(tile.place.xy + at * tile.place.z + offset, tile.bounds.xy, tile.bounds.zw);
+			lit += shadow_maps.SampleCmpLevelZero(shadow_sampler, float3(uv, float(layer)), depth);
+		}
+	}
+
+	return lit / 9.0;
+}
+
+// how much of the sun's light reaches a point.
 float shadowing(float3 world_position, float3 normal, float lean, int slice) {
-	return 1.0;
+	if (globals.shadow.z < 0.5 || slice >= 4) {
+		return 1.0;
+	}
+
+	float push = cascade_texel(slice) * lerp(2.0, 4.0, clamp(lean, 0.0, 1.0));
+	float3 at = world_position + normal * push;
+	Landing landed = cascade_landing(at, slice);
+
+	if (!landed.inside) {
+		return 1.0;
+	}
+
+	return gather(globals.cascade_tiles[landed.tile], landed.uv, landed.depth);
 }
 
 int cascade_of(float view_depth) {
@@ -443,6 +557,15 @@ int cascade_of(float view_depth) {
 	if (view_depth <= globals.splits.x) { slice = 0; }
 
 	return slice;
+}
+
+float3 cascade_color(int slice) {
+	if (slice <= 0) { return float3(1.0, 0.55, 0.55); }
+	if (slice == 1) { return float3(0.55, 1.0, 0.55); }
+	if (slice == 2) { return float3(0.55, 0.7, 1.0); }
+	if (slice == 3) { return float3(1.0, 0.95, 0.55); }
+
+	return float3(1.0, 1.0, 1.0);
 }
 
 // a surface faded towards the fog by how far away it is. a density of nought
@@ -662,6 +785,9 @@ float3 shaded(
 			+ surface.emission,
 		float3(HDR_CEILING, HDR_CEILING, HDR_CEILING),
 	);
+	if (globals.shadow.w >= 0.5) {
+		color *= cascade_color(slice);
+	}
 
 	return fogged(color, input.world_position);
 }

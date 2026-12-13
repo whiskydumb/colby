@@ -5,6 +5,7 @@
 #include "engine/gpu.hpp"
 #include "engine/post.hpp"
 #include "engine/shader.hpp"
+#include "engine/shadow.hpp"
 #include "engine/vma_raii.hpp"
 #include "engine/vulkan_util.hpp"
 
@@ -12,9 +13,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -26,6 +29,8 @@ namespace colby::engine {
 		using core::Vec3;
 		using core::Vec4;
 		using core::abi::Blend;
+		using core::abi::Light;
+		using core::abi::LightKind;
 		using core::abi::Material;
 		using core::abi::MaterialId;
 		using core::abi::MeshData;
@@ -183,6 +188,13 @@ namespace colby::engine {
 			std::uint32_t at = 0;
 		};
 
+		struct Shining {
+			float near = 0.0F;
+			Lamp lamp{};
+			Light light = Light::NONE;
+			core::abi::Transform at = core::abi::Transform::IDENTITY;
+		};
+
 		struct Placed {
 			Vec3 center{0.0F};
 			Vec3 edges[3]{Vec3(0.0F), Vec3(0.0F), Vec3(0.0F)};
@@ -230,6 +242,16 @@ namespace colby::engine {
 			return out;
 		}
 
+		/// rust `f32::total_cmp` as a strict less-than key, including nan and signed zero.
+		[[nodiscard]] bool total_less(float one, float two) {
+			const auto key = [](float value) {
+				const auto bits = std::bit_cast<std::uint32_t>(value);
+				const std::uint32_t ordered = (bits & 0x80000000U) != 0U ? bits ^ 0x7FFFFFFFU : bits;
+				return std::bit_cast<std::int32_t>(ordered);
+			};
+			return key(one) < key(two);
+		}
+
 		[[nodiscard]] bool behind(float distance, float reach) {
 			const float margin = CULL_SLACK * (1.0F + std::abs(distance) + reach);
 			return distance < -(reach + margin);
@@ -250,6 +272,55 @@ namespace colby::engine {
 									std::abs(core::detail::glam_dot(normal, placed.edges[2]));
 				return !behind(distance, reach);
 			});
+		}
+
+		[[nodiscard]] bool frustum_holds_ball(const Frustum& frustum, const Vec3& center, float radius) {
+			return std::ranges::all_of(frustum.planes, [center, radius](const Vec4& plane) {
+				const Vec3 normal(plane.x, plane.y, plane.z);
+				const float distance = core::detail::glam_dot(normal, center) + plane.w;
+				return !behind(distance, core::detail::rust_max(radius, 0.0F));
+			});
+		}
+
+		/// one light in the world, packed exactly as rust's `Lamp::of` packs it.
+		[[nodiscard]] Lamp lamp_of(const Light& light, const core::abi::Transform& at) {
+			Lamp packed{};
+			packed.position_range[0] = at.position.x;
+			packed.position_range[1] = at.position.y;
+			packed.position_range[2] = at.position.z;
+			packed.position_range[3] = light.range;
+			const Vec3 color = light.color * light.intensity;
+			packed.color[0] = color.x;
+			packed.color[1] = color.y;
+			packed.color[2] = color.z;
+			packed.color[3] = 0.0F;
+			const Vec3 direction = core::detail::glam_normalize_or(
+				core::detail::glam_quat_mul_vec3(at.rotation, Vec3(0.0F, 0.0F, -1.0F)), Vec3(0.0F, 0.0F, -1.0F));
+			packed.direction[0] = direction.x;
+			packed.direction[1] = direction.y;
+			packed.direction[2] = direction.z;
+			packed.direction[3] = 1.0F;
+
+			if (light.kind == LightKind::Spot) {
+				const auto [inner, outer] = light.cone();
+				const float cos_inner = std::cos(inner);
+				const float cos_outer = std::cos(outer);
+				const float scale = 1.0F / core::detail::rust_max(cos_inner - cos_outer, 1.0e-4F);
+				packed.color[3] = scale;
+				packed.direction[3] = -cos_outer * scale;
+			}
+			return packed;
+		}
+
+		/// the column-major bytes of a matrix, put back into glm's shape.
+		[[nodiscard]] Mat4 matrix_from_columns(const float values[16]) {
+			Mat4 out(1.0F);
+			for (std::size_t column = 0; column < 4; ++column) {
+				for (std::size_t row = 0; row < 4; ++row) {
+					out[static_cast<int>(column)][static_cast<int>(row)] = values[(column * 4) + row];
+				}
+			}
+			return out;
 		}
 
 		[[nodiscard]] Placed placed_of(const GpuMesh& mesh, const Mat4& matrix) {
@@ -413,101 +484,7 @@ namespace colby::engine {
 																			 VkShaderModule shader,
 																			 const char* fragment, VkFormat format,
 																			 VkFormat depth_format) {
-			const std::array bindings{
-				VkVertexInputBindingDescription{.binding = 0, .stride = 48, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX},
-				VkVertexInputBindingDescription{
-					.binding = 1,
-					.stride = 128,
-					.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE,
-				},
-				VkVertexInputBindingDescription{.binding = 2, .stride = 16, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX},
-			};
-			const std::array attributes{
-				VkVertexInputAttributeDescription{
-					.location = 0,
-					.binding = 0,
-					.format = VK_FORMAT_R32G32B32_SFLOAT,
-					.offset = 0,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 1,
-					.binding = 0,
-					.format = VK_FORMAT_R32G32B32_SFLOAT,
-					.offset = 12,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 2,
-					.binding = 0,
-					.format = VK_FORMAT_R32G32_SFLOAT,
-					.offset = 24,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 3,
-					.binding = 0,
-					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
-					.offset = 32,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 4,
-					.binding = 1,
-					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
-					.offset = 0,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 5,
-					.binding = 1,
-					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
-					.offset = 16,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 6,
-					.binding = 1,
-					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
-					.offset = 32,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 7,
-					.binding = 1,
-					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
-					.offset = 48,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 8,
-					.binding = 1,
-					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
-					.offset = 64,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 9,
-					.binding = 1,
-					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
-					.offset = 80,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 10,
-					.binding = 1,
-					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
-					.offset = 96,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 11,
-					.binding = 1,
-					.format = VK_FORMAT_R32G32B32A32_UINT,
-					.offset = 112,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 14,
-					.binding = 2,
-					.format = VK_FORMAT_R16G16B16A16_UNORM,
-					.offset = 0,
-				},
-				VkVertexInputAttributeDescription{
-					.location = 15,
-					.binding = 2,
-					.format = VK_FORMAT_R32G32_SFLOAT,
-					.offset = 8,
-				},
-			};
+			const auto& vertex_layout = vkutil::static_mesh_vertex_input();
 			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
 			std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
 			stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -520,10 +497,10 @@ namespace colby::engine {
 			stages[1].pName = fragment;
 			VkPipelineVertexInputStateCreateInfo vertex_input{};
 			vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-			vertex_input.vertexBindingDescriptionCount = static_cast<std::uint32_t>(bindings.size());
-			vertex_input.pVertexBindingDescriptions = bindings.data();
-			vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size());
-			vertex_input.pVertexAttributeDescriptions = attributes.data();
+			vertex_input.vertexBindingDescriptionCount = static_cast<std::uint32_t>(vertex_layout.bindings.size());
+			vertex_input.pVertexBindingDescriptions = vertex_layout.bindings.data();
+			vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(vertex_layout.attributes.size());
+			vertex_input.pVertexAttributeDescriptions = vertex_layout.attributes.data();
 			VkPipelineInputAssemblyStateCreateInfo assembly{};
 			assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
 			assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -597,7 +574,6 @@ namespace colby::engine {
 		VmaImage depth;
 		detail::UniqueHandle<VkImageView> depth_view;
 		bool depth_started = false;
-		bool shadow_started = false;
 		VmaBuffer globals_buffer;
 		VmaBuffer plain_buffer;
 		std::size_t plain_vertices = 0;
@@ -611,17 +587,14 @@ namespace colby::engine {
 		UploadedTexture reflections;
 		UploadedTexture lightmap;
 		UploadedTexture probes;
-		VmaImage shadow_map;
-		detail::UniqueHandle<VkImageView> shadow_view;
+		std::unique_ptr<shadow::Maps> maps;
 		detail::UniqueHandle<VkSampler> samplers[2];
 		detail::UniqueHandle<VkSampler> decal_sampler;
 		detail::UniqueHandle<VkSampler> environment_sampler;
 		detail::UniqueHandle<VkSampler> split_sampler;
 		detail::UniqueHandle<VkSampler> lightmap_sampler;
-		detail::UniqueHandle<VkSampler> shadow_sampler;
 		detail::UniqueHandle<VkDescriptorSetLayout> frame_layout;
 		detail::UniqueHandle<VkDescriptorSetLayout> material_layout;
-		detail::UniqueHandle<VkDescriptorSetLayout> shadow_layout;
 		detail::UniqueHandle<VkDescriptorSetLayout> joints_layout;
 		detail::UniqueHandle<VkPipelineLayout> pipeline_layout;
 		detail::UniqueHandle<VkShaderModule> shader;
@@ -629,7 +602,6 @@ namespace colby::engine {
 		detail::UniqueHandle<VkPipeline> masked_pipeline;
 		detail::UniqueHandle<VkDescriptorPool> descriptor_pool;
 		VkDescriptorSet frame_set = VK_NULL_HANDLE;
-		VkDescriptorSet shadow_set = VK_NULL_HANDLE;
 		VkDescriptorSet joints_set = VK_NULL_HANDLE;
 		std::vector<GpuMesh> meshes;
 		std::vector<UploadedTexture> textures;
@@ -650,6 +622,7 @@ namespace colby::engine {
 
 	core::Result<std::unique_ptr<SceneRenderer>> SceneRenderer::create(Gpu& gpu,
 																	   const std::filesystem::path& shader_path,
+																	   const std::filesystem::path& shadow_shader_path,
 																	   std::uint32_t width, std::uint32_t height) {
 		auto impl = std::make_unique<Impl>();
 		impl->gpu = &gpu;
@@ -713,12 +686,6 @@ namespace colby::engine {
 						 stand_in(gpu, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, zeros8, "creating the lightmap stand-in"));
 		COLBY_SCENE_TAKE(impl->probes,
 						 stand_in(gpu, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, zeros8, "creating the probes stand-in"));
-		COLBY_SCENE_TAKE(impl->shadow_map,
-						 vma_detail::image(allocator, 1, 1, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT,
-										   "creating the shadow-map stand-in", 1, 1));
-		COLBY_SCENE_TAKE(impl->shadow_view, vma_detail::view(device, impl->shadow_map.get(), VK_FORMAT_D32_SFLOAT,
-															 VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY));
-
 		COLBY_SCENE_TAKE(impl->samplers[0], make_sampler(device, VK_SAMPLER_ADDRESS_MODE_REPEAT, true, false));
 		COLBY_SCENE_TAKE(impl->samplers[1], make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, true, false));
 		COLBY_SCENE_TAKE(impl->decal_sampler,
@@ -729,8 +696,6 @@ namespace colby::engine {
 						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, false));
 		COLBY_SCENE_TAKE(impl->lightmap_sampler,
 						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, false));
-		COLBY_SCENE_TAKE(impl->shadow_sampler,
-						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, true));
 
 		const VkShaderStageFlags fragment = VK_SHADER_STAGE_FRAGMENT_BIT;
 		const VkShaderStageFlags both = static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_VERTEX_BIT) |
@@ -763,20 +728,21 @@ namespace colby::engine {
 													vkutil::binding(12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
 													vkutil::binding(13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment)},
 												   "creating the material descriptor layout"));
-		COLBY_SCENE_TAKE(impl->shadow_layout,
-						 vkutil::descriptor_layout(device,
-												   {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
-													vkutil::binding(1, VK_DESCRIPTOR_TYPE_SAMPLER, fragment)},
-												   "creating the shadow descriptor layout"));
 		COLBY_SCENE_TAKE(impl->joints_layout,
 						 vkutil::descriptor_layout(
 							 device,
 							 {vkutil::binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_VERTEX_BIT)},
 							 "creating the joints descriptor layout"));
+		auto shadow_maps =
+			shadow::Maps::create(gpu, impl->joints_layout.get(), impl->material_layout.get(), shadow_shader_path);
+		if (!shadow_maps) {
+			return std::unexpected(shadow_maps.error());
+		}
+		impl->maps = std::move(*shadow_maps);
 		const std::array layouts{
 			impl->frame_layout.get(),
 			impl->material_layout.get(),
-			impl->shadow_layout.get(),
+			impl->maps->sample_layout(),
 			impl->joints_layout.get(),
 		};
 		VkPipelineLayoutCreateInfo pipeline_layout{};
@@ -821,7 +787,6 @@ namespace colby::engine {
 		impl->descriptor_pool = vkutil::device_handle<VkDescriptorPool, vkDestroyDescriptorPool>(device, held_pool);
 		const std::vector<VkDescriptorSetLayout> set_layouts{
 			impl->frame_layout.get(),
-			impl->shadow_layout.get(),
 			impl->joints_layout.get(),
 		};
 		auto sets = vkutil::descriptor_sets(device, impl->descriptor_pool.get(), set_layouts,
@@ -830,8 +795,7 @@ namespace colby::engine {
 			return std::unexpected(sets.error());
 		}
 		impl->frame_set = (*sets)[0];
-		impl->shadow_set = (*sets)[1];
-		impl->joints_set = (*sets)[2];
+		impl->joints_set = (*sets)[1];
 		vkutil::write_buffer_descriptor(device, impl->frame_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 										impl->globals_buffer.get(), sizeof(Globals));
 		vkutil::write_image_descriptor(device, impl->frame_set, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -860,10 +824,6 @@ namespace colby::engine {
 										impl->places_buffer.get(), 16);
 		vkutil::write_image_descriptor(device, impl->frame_set, 13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
 									   impl->probes.view.get(), VK_NULL_HANDLE);
-		vkutil::write_image_descriptor(device, impl->shadow_set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-									   impl->shadow_view.get(), VK_NULL_HANDLE);
-		vkutil::write_image_descriptor(device, impl->shadow_set, 1, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
-									   impl->shadow_sampler.get());
 		vkutil::write_buffer_descriptor(device, impl->joints_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 										impl->joints_buffer.get(), 64);
 		// NOLINTNEXTLINE(clang-analyzer-core.StackAddressEscape)
@@ -1048,7 +1008,124 @@ namespace colby::engine {
 		globals.forward[0] = forward.x;
 		globals.forward[1] = forward.y;
 		globals.forward[2] = forward.z;
-		globals.shadow[0] = 1.0F / 2048.0F;
+
+		// the lamp array, nearest first, and the local tiles handed out in that
+		// order. the uniforms always hold finite dark lamps and identity views:
+		// rust resets them even in a frame whose atlas has no room.
+		for (Lamp& lamp : globals.lamps) {
+			lamp.direction[2] = -1.0F;
+			lamp.direction[3] = 1.0F;
+		}
+		const shadow::Tile empty_local = shadow::Tile::local(0);
+		const auto identity_columns = columns(Mat4(1.0F));
+		for (std::size_t tile = 0; tile < LOCAL_TILES; ++tile) {
+			std::ranges::copy(empty_local.bounds, globals.lamp_tiles[tile].bounds);
+			std::ranges::copy(empty_local.place, globals.lamp_tiles[tile].place);
+			std::ranges::copy(identity_columns, globals.lamp_views[tile]);
+		}
+
+		const Frustum view = frustum_of(projection);
+		std::vector<Shining> shining;
+		shining.reserve(scene.entities.size());
+		for (const SceneEntity& entity : scene.entities) {
+			const Light& light = entity.light;
+			if (!light.is_lit() || entity.hidden) {
+				continue;
+			}
+			const core::abi::Transform& at = entity.transform;
+			if (!frustum_holds_ball(view, at.position, light.range)) {
+				continue;
+			}
+			shining.push_back(Shining{
+				.near = core::detail::glam_length(at.position - scene.camera.position) - light.range,
+				.lamp = lamp_of(light, at),
+				.light = light,
+				.at = at,
+			});
+		}
+		std::ranges::stable_sort(shining,
+								 [](const Shining& one, const Shining& two) { return total_less(one.near, two.near); });
+		if (shining.size() > MAX_LAMPS) {
+			shining.resize(MAX_LAMPS);
+		}
+		for (std::size_t index = 0; index < shining.size(); ++index) {
+			globals.lamps[index] = shining[index].lamp;
+		}
+		globals.counts[0] = static_cast<std::uint32_t>(shining.size());
+
+		std::uint32_t lamp_maps = 0;
+		if (scene.shadows) {
+			shadow::Slots slots = shadow::Slots::with_room(LOCAL_TILES);
+			for (std::size_t index = 0; index < shining.size(); ++index) {
+				const Shining& lit = shining[index];
+				std::uint32_t wanted = 0;
+				if (lit.light.kind == LightKind::Point) {
+					wanted = 6;
+				} else if (lit.light.kind == LightKind::Spot) {
+					wanted = 1;
+				} else {
+					continue;
+				}
+				if (!lit.light.shadow) {
+					continue;
+				}
+				const std::optional<std::uint32_t> first = slots.take(wanted);
+				if (!first) {
+					continue;
+				}
+				const float spread =
+					wanted == 6 ? shadow::point_spread() : shadow::cone_spread(lit.light.cone().second);
+				globals.lamps[index].shadow[0] = static_cast<float>(*first);
+				globals.lamps[index].shadow[1] = static_cast<float>(wanted);
+				globals.lamps[index].shadow[2] = spread;
+				globals.lamps[index].shadow[3] = 0.0F;
+
+				for (std::uint32_t face = 0; face < wanted; ++face) {
+					const Mat4 matrix =
+						wanted == 6 ?
+							shadow::faces(lit.at.position, lit.light.range)[face] :
+							shadow::cone(lit.at.position,
+										 core::detail::glam_quat_mul_vec3(lit.at.rotation, Vec3(0.0F, 0.0F, -1.0F)),
+										 lit.light.range, lit.light.cone().second);
+					const std::uint32_t tile = *first + face;
+					if (tile >= LOCAL_TILES) {
+						continue;
+					}
+					const shadow::Tile local = shadow::Tile::local(tile);
+					std::ranges::copy(local.bounds, globals.lamp_tiles[tile].bounds);
+					std::ranges::copy(local.place, globals.lamp_tiles[tile].place);
+					const auto matrix_columns = columns(matrix);
+					std::ranges::copy(matrix_columns, globals.lamp_views[tile]);
+				}
+			}
+			lamp_maps = slots.used();
+			for (std::uint32_t tile = 0; tile < std::min(lamp_maps, LOCAL_TILES); ++tile) {
+				const Mat4 matrix = matrix_from_columns(globals.lamp_views[tile]);
+				if (auto uploaded = impl.maps->upload_local(tile, matrix); !uploaded) {
+					return std::unexpected(uploaded.error());
+				}
+			}
+		}
+
+		if (scene.shadows) {
+			const shadow::Cascades cascades = shadow::fit(scene.camera, aspect, scene.light, 50.0F);
+			if (auto uploaded = impl.maps->upload(cascades); !uploaded) {
+				return std::unexpected(uploaded.error());
+			}
+			for (std::size_t slice = 0; slice < shadow::CASCADES; ++slice) {
+				const auto cascade_columns = columns(cascades.matrices[slice]);
+				std::ranges::copy(cascade_columns, globals.light_view_projection[slice]);
+				globals.splits[slice] = cascades.splits[slice];
+				globals.cascade_texels[slice] = cascades.texels[slice];
+			}
+			const auto tiles = shadow::cascade_tiles();
+			for (std::size_t slice = 0; slice < shadow::CASCADES; ++slice) {
+				std::ranges::copy(tiles[slice].bounds, globals.cascade_tiles[slice].bounds);
+				std::ranges::copy(tiles[slice].place, globals.cascade_tiles[slice].place);
+			}
+			globals.shadow[0] = 1.0F / static_cast<float>(shadow::RESOLUTION);
+			globals.shadow[2] = 1.0F;
+		}
 		globals.fog[0] = 0.55F;
 		globals.fog[1] = 0.60F;
 		globals.fog[2] = 0.68F;
@@ -1061,7 +1138,6 @@ namespace colby::engine {
 		vmaUnmapMemory(allocator, impl.globals_buffer.allocation());
 
 		// cull, flatten and batch in the sorted-key order of the rust scene.
-		const Frustum view = frustum_of(projection);
 		std::vector<Placement> staged;
 		std::vector<Ordered> order;
 		for (std::size_t index = 0; index < scene.entities.size(); ++index) {
@@ -1127,6 +1203,90 @@ namespace colby::engine {
 							  one.entity) < std::tuple(two.pass, two.depth, two.mesh, two.level, two.material,
 													   two.ambient, two.small, two.entity);
 		});
+		std::vector<Placement> shadow_staged;
+		std::vector<Ordered> shadow_order;
+		for (std::size_t index = 0; index < scene.entities.size(); ++index) {
+			const SceneEntity& entity = scene.entities[index];
+			if (entity.hidden) {
+				continue;
+			}
+			const std::size_t mesh_slot = entity.renderable.mesh.slot();
+			if (mesh_slot == 0 || mesh_slot >= scene.meshes.size() || mesh_slot >= impl.meshes.size()) {
+				continue;
+			}
+			std::size_t material_slot = entity.renderable.material.slot();
+			if (scene.materials.size() != 0) {
+				material_slot = std::min(material_slot, scene.materials.size() - 1);
+			}
+			if (material_slot >= impl.materials.size() || impl.materials[material_slot].set == VK_NULL_HANDLE) {
+				continue;
+			}
+			const Material* material = scene.materials.get(entity.renderable.material);
+			const Material surface = material == nullptr ? Material::DEFAULT : *material;
+			if (surface.blend == Blend::Alpha) {
+				continue;
+			}
+			const GpuMesh& mesh = impl.meshes[mesh_slot];
+			if (mesh.index_count == 0) {
+				continue;
+			}
+			const Mat4 model = entity.transform.matrix();
+			const Vec3 normal = normal_scale(entity.transform.scale);
+			const Vec3 tint = entity.renderable.color * surface.base_color;
+			Placement placement;
+			const auto model_columns = columns(model);
+			std::ranges::copy(model_columns, placement.model);
+			placement.tint[0] = tint.x;
+			placement.tint[1] = tint.y;
+			placement.tint[2] = tint.z;
+			placement.tint[3] = surface.opacity;
+			placement.surface[0] = surface.metallic;
+			placement.surface[1] = surface.roughness;
+			placement.surface[2] = surface.uv_scale.x;
+			placement.surface[3] = surface.uv_scale.y;
+			placement.normal_scale[0] = normal.x;
+			placement.normal_scale[1] = normal.y;
+			placement.normal_scale[2] = normal.z;
+			const auto at = static_cast<std::uint32_t>(shadow_staged.size());
+			shadow_staged.push_back(placement);
+			shadow_order.push_back(Ordered{
+				.pass = 0,
+				.depth = 0,
+				.mesh = static_cast<std::uint32_t>(mesh_slot),
+				.level = 0,
+				.material = static_cast<std::uint32_t>(material_slot),
+				.ambient = 0,
+				.small = false,
+				.entity = index,
+				.blend = surface.blend,
+				.at = at,
+			});
+		}
+		std::ranges::sort(shadow_order, [](const Ordered& one, const Ordered& two) {
+			return std::tuple(one.mesh, one.level, one.material, one.ambient, one.small, one.entity) <
+				   std::tuple(two.mesh, two.level, two.material, two.ambient, two.small, two.entity);
+		});
+		std::vector<Placement> shadow_placements;
+		std::vector<Batch> shadow_batches;
+		for (const Ordered& entry : shadow_order) {
+			const auto first = static_cast<std::uint32_t>(shadow_placements.size());
+			shadow_placements.push_back(shadow_staged[entry.at]);
+			if (!shadow_batches.empty() && shadow_batches.back().mesh == entry.mesh &&
+				shadow_batches.back().material == entry.material &&
+				shadow_batches.back().level == static_cast<std::uint8_t>(entry.level)) {
+				shadow_batches.back().count += 1;
+			} else {
+				shadow_batches.push_back(Batch{
+					.mesh = entry.mesh,
+					.material = entry.material,
+					.first = first,
+					.count = 1,
+					.level = static_cast<std::uint8_t>(entry.level),
+					.blend = entry.blend,
+				});
+			}
+		}
+
 		std::vector<Placement> placements;
 		std::vector<Batch> batches;
 		std::vector<Batch> blended;
@@ -1160,6 +1320,17 @@ namespace colby::engine {
 				return std::unexpected(created.error());
 			}
 			instances = std::move(*created);
+		}
+
+		VmaBuffer shadow_instances;
+		if (scene.shadows && !shadow_placements.empty()) {
+			auto created =
+				vma_detail::buffer(allocator, shadow_placements.data(), shadow_placements.size() * sizeof(Placement),
+								   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "creating the shadow placement buffer");
+			if (!created) {
+				return std::unexpected(created.error());
+			}
+			shadow_instances = std::move(*created);
 		}
 
 		if (const VkResult result = vkResetCommandBuffer(impl.command, 0); result != VK_SUCCESS) {
@@ -1199,13 +1370,134 @@ namespace colby::engine {
 								  texture->levels, texture->layers);
 			texture->pending = false;
 		}
-		if (!impl.shadow_started) {
-			vkutil::image_barrier(impl.command, impl.shadow_map.get(), VK_IMAGE_ASPECT_DEPTH_BIT,
-								  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-								  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-								  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-			impl.shadow_started = true;
+
+		if (scene.shadows) {
+			impl.maps->record_depth_transition(impl.command);
+
+			// one map's caster list, with the matrix slot already bound by its
+			// caller. `local` picks the unbiased lamp pipelines rather than the
+			// biased cascade ones.
+			const auto draw_casters = [&](bool local) {
+				VkPipeline bound_shadow = VK_NULL_HANDLE;
+				if (shadow_instances.get() == VK_NULL_HANDLE) {
+					return;
+				}
+				VkBuffer instance_buffer = shadow_instances.get();
+				const VkDeviceSize instance_offset = 0;
+				vkCmdBindVertexBuffers(impl.command, 1, 1, &instance_buffer, &instance_offset);
+				for (const Batch& batch : shadow_batches) {
+					if (batch.mesh >= impl.meshes.size() || batch.material >= impl.materials.size()) {
+						continue;
+					}
+					const GpuMesh& mesh = impl.meshes[batch.mesh];
+					const GpuMaterial& material = impl.materials[batch.material];
+					VkPipeline pipeline = impl.maps->casting(local, batch.blend == Blend::Mask, false);
+					if (pipeline == VK_NULL_HANDLE) {
+						continue;
+					}
+					if (pipeline != bound_shadow) {
+						vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+						bound_shadow = pipeline;
+					}
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.maps->pipeline_layout(),
+											2, 1, &material.set, 0, nullptr);
+					const std::array vertex_buffers{
+						mesh.vertices.get(),
+						shadow_instances.get(),
+						mesh.paint.get() != VK_NULL_HANDLE ? mesh.paint.get() : impl.plain_buffer.get(),
+					};
+					const std::array<VkDeviceSize, 3> offsets{0, 0, 0};
+					vkCmdBindVertexBuffers(impl.command, 0, 1, vertex_buffers.data(), offsets.data());
+					vkCmdBindVertexBuffers(impl.command, 2, 1, &vertex_buffers[2], &offsets[2]);
+					vkCmdBindIndexBuffer(impl.command, mesh.indices.get(), 0, VK_INDEX_TYPE_UINT32);
+					std::uint32_t first_index = 0;
+					std::uint32_t index_count = mesh.index_count;
+					if (batch.level > 0 && static_cast<std::size_t>(batch.level - 1) < mesh.levels.size()) {
+						const LevelRun& run = mesh.levels[batch.level - 1];
+						first_index = run.first;
+						index_count = run.count;
+					}
+					vkCmdDrawIndexed(impl.command, index_count, batch.count, first_index, 0, batch.first);
+				}
+			};
+
+			for (std::uint32_t cascade = 0; cascade < shadow::CASCADES; ++cascade) {
+				VkRenderingAttachmentInfo shadow_depth{};
+				shadow_depth.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+				shadow_depth.imageView = impl.maps->layer(cascade);
+				shadow_depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+				shadow_depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+				shadow_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+				shadow_depth.clearValue.depthStencil.depth = 1.0F;
+				VkRenderingInfo shadow_pass{};
+				shadow_pass.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+				shadow_pass.renderArea = {
+					.offset = {.x = 0, .y = 0},
+					.extent = {.width = shadow::RESOLUTION, .height = shadow::RESOLUTION},
+				};
+				shadow_pass.layerCount = 1;
+				shadow_pass.colorAttachmentCount = 0;
+				shadow_pass.pDepthAttachment = &shadow_depth;
+				vkCmdBeginRendering(impl.command, &shadow_pass);
+				vkutil::full_viewport(impl.command, shadow::RESOLUTION, shadow::RESOLUTION);
+				VkDescriptorSet matrix_set = impl.maps->slot(cascade);
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.maps->pipeline_layout(), 0,
+										1, &matrix_set, 0, nullptr);
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.maps->pipeline_layout(), 1,
+										1, &impl.joints_set, 0, nullptr);
+				draw_casters(false);
+				vkCmdEndRendering(impl.command);
+			}
+
+			// every lamp map is one pass over the atlas's fifth layer: cleared
+			// once, then cut to one tile at a time by the viewport and scissor.
+			if (lamp_maps > 0) {
+				VkRenderingAttachmentInfo lamp_depth{};
+				lamp_depth.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+				lamp_depth.imageView = impl.maps->layer(shadow::CASCADES);
+				lamp_depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+				lamp_depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+				lamp_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+				lamp_depth.clearValue.depthStencil.depth = 1.0F;
+				VkRenderingInfo lamp_pass{};
+				lamp_pass.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+				lamp_pass.renderArea = {
+					.offset = {.x = 0, .y = 0},
+					.extent = {.width = shadow::RESOLUTION, .height = shadow::RESOLUTION},
+				};
+				lamp_pass.layerCount = 1;
+				lamp_pass.colorAttachmentCount = 0;
+				lamp_pass.pDepthAttachment = &lamp_depth;
+				vkCmdBeginRendering(impl.command, &lamp_pass);
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.maps->pipeline_layout(), 1,
+										1, &impl.joints_set, 0, nullptr);
+				for (std::uint32_t tile = 0; tile < std::min(lamp_maps, LOCAL_TILES); ++tile) {
+					const auto [x, y, side] = shadow::Tile::local(tile).viewport();
+					const VkViewport viewport{
+						.x = static_cast<float>(x),
+						.y = static_cast<float>(y + side),
+						.width = static_cast<float>(side),
+						.height = -static_cast<float>(side),
+						.minDepth = 0.0F,
+						.maxDepth = 1.0F,
+					};
+					const VkRect2D scissor{
+						.offset = {.x = static_cast<std::int32_t>(x), .y = static_cast<std::int32_t>(y)},
+						.extent = {.width = side, .height = side},
+					};
+					vkCmdSetViewport(impl.command, 0, 1, &viewport);
+					vkCmdSetScissor(impl.command, 0, 1, &scissor);
+					VkDescriptorSet matrix_set = impl.maps->slot(shadow::CASCADES + tile);
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.maps->pipeline_layout(),
+											0, 1, &matrix_set, 0, nullptr);
+					draw_casters(true);
+				}
+				vkCmdEndRendering(impl.command);
+			}
+			impl.maps->record_sample_transition(impl.command);
 		}
+		impl.maps->record_sample_transition(impl.command);
+
 		post.prepare_target(impl.command);
 		if (!impl.depth_started) {
 			vkutil::image_barrier(impl.command, impl.depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1243,8 +1535,9 @@ namespace colby::engine {
 		vkutil::full_viewport(impl.command, impl.width, impl.height);
 		vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 0, 1,
 								&impl.frame_set, 0, nullptr);
+		VkDescriptorSet shadow_set = impl.maps->sample_set();
 		vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 2, 1,
-								&impl.shadow_set, 0, nullptr);
+								&shadow_set, 0, nullptr);
 		vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 3, 1,
 								&impl.joints_set, 0, nullptr);
 		if (instances.get() != VK_NULL_HANDLE) {

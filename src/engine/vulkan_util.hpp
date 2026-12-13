@@ -9,6 +9,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -46,6 +47,128 @@ namespace colby::engine::vkutil {
 		dependency.imageMemoryBarrierCount = 1;
 		dependency.pImageMemoryBarriers = &barrier;
 		vkCmdPipelineBarrier2(command, &dependency);
+	}
+
+	/// the three vertex/input streams of one static batch, in the scene's exact layout.
+	struct StaticMeshVertexInput {
+		std::array<VkVertexInputBindingDescription, 3> bindings{};
+		std::array<VkVertexInputAttributeDescription, 14> attributes{};
+	};
+
+	/// the shared static-batch vertex layout: mesh, placements and paint.
+	///
+	/// the scene pass, the shadow passes and the pass before the scene all have
+	/// to agree on these numbers because a location belongs to the pipeline rather
+	/// than to one shader. skinned pipelines add their fourth stream separately.
+	[[nodiscard]] inline const StaticMeshVertexInput& static_mesh_vertex_input() {
+		static const StaticMeshVertexInput input{
+			.bindings =
+				std::array{
+					VkVertexInputBindingDescription{
+						.binding = 0,
+						.stride = 48,
+						.inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+					},
+					VkVertexInputBindingDescription{
+						.binding = 1,
+						.stride = 128,
+						.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE,
+					},
+					VkVertexInputBindingDescription{
+						.binding = 2,
+						.stride = 16,
+						.inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+					},
+				},
+			.attributes =
+				std::array{
+					VkVertexInputAttributeDescription{
+						.location = 0,
+						.binding = 0,
+						.format = VK_FORMAT_R32G32B32_SFLOAT,
+						.offset = 0,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 1,
+						.binding = 0,
+						.format = VK_FORMAT_R32G32B32_SFLOAT,
+						.offset = 12,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 2,
+						.binding = 0,
+						.format = VK_FORMAT_R32G32_SFLOAT,
+						.offset = 24,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 3,
+						.binding = 0,
+						.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+						.offset = 32,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 4,
+						.binding = 1,
+						.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+						.offset = 0,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 5,
+						.binding = 1,
+						.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+						.offset = 16,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 6,
+						.binding = 1,
+						.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+						.offset = 32,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 7,
+						.binding = 1,
+						.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+						.offset = 48,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 8,
+						.binding = 1,
+						.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+						.offset = 64,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 9,
+						.binding = 1,
+						.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+						.offset = 80,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 10,
+						.binding = 1,
+						.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+						.offset = 96,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 11,
+						.binding = 1,
+						.format = VK_FORMAT_R32G32B32A32_UINT,
+						.offset = 112,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 14,
+						.binding = 2,
+						.format = VK_FORMAT_R16G16B16A16_UNORM,
+						.offset = 0,
+					},
+					VkVertexInputAttributeDescription{
+						.location = 15,
+						.binding = 2,
+						.format = VK_FORMAT_R32G32_SFLOAT,
+						.offset = 8,
+					},
+				},
+		};
+		return input;
 	}
 
 	/// the description of one descriptor binding.

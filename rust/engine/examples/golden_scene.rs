@@ -1,30 +1,31 @@
-//! The step-7a golden scene, rendered once through the engine's real pipeline
-//! (HDR target, luminance meter, eye adaptation and ACES) and written to
-//! `tests/golden/scene_pbr.png`, with the numbers the scene is made of written
-//! to `tests/golden/scene_pbr.txt` beside it.
+//! The step-7 golden scenes, rendered once each through the engine's real
+//! pipeline (HDR target, luminance meter, eye adaptation and ACES) and written
+//! to `tests/golden/scene_pbr.png`, `scene_shadows.png` and `scene_lamps.png`,
+//! with the numbers each scene is made of written beside it.
 //!
-//! **This is the picture the C++ port is diffed against, and nothing in it is
+//! **These are pictures the C++ port is diffed against, and nothing in them is
 //! there for looks.** Every entity exercises a corner of the mesh/PBR pass the
 //! port has to reproduce: the roughness sweep and the two metals pin the BRDF,
 //! the checkerboard pins texture sampling, the cutout pins the masked-alpha
 //! pipeline, the emissive block pins the glow added after all lighting, and
 //! the tinted cube pins the entity color multiplying the material's. The
-//! camera, the light and the ambient are the capture test's own.
+//! shadow scene pins the cascades; the lamp scene pins local light packing,
+//! attenuation, cone falloff and the one- and six-tile shadow paths.
 //!
-//! Run it twice and the two files are byte-identical: the eye opens already
-//! adapted on the first frame, so one cold frame is the whole story.
+//! Run it twice and the files are byte-identical: every scene is drawn by its
+//! own cold capture, so one frame is the whole story.
 
 use std::{path::Path, process::ExitCode};
 
 use colby_core::{
 	abi::{
-		Material, MeshId, Renderable, Texel, TextureData, Transform, World,
+		Light, Material, MeshId, Renderable, Texel, TextureData, Transform, World,
 		cvar::Value,
 		material::{Blend, MaterialId},
 	},
 	glam::{Quat, Vec3},
 };
-use colby_engine::{Capture, Gpu, wgpu::Backends};
+use colby_engine::{Capture, Gpu, Image, wgpu::Backends};
 
 /// The size of the golden picture.
 const SIZE: (u32, u32) = (1280, 720);
@@ -278,10 +279,16 @@ fn golden_world() -> (World, Vec<MaterialId>) {
 	// what this slice does not port; everything else is as it ships. Registered
 	// with the shipping defaults and then set, so that the values are touched:
 	// a variable somebody moved is never quietly re-registered back over.
-	world.cvars.var("r.shadows", Value::Bool(true), "");
+	world
+		.cvars
+		.var("r.shadows", Value::Bool(true), "");
 	world.cvars.var("r.msaa", Value::Float(4.0), "");
-	world.cvars.var("r.occlusion", Value::Float(1.0), "");
-	world.cvars.var("r.reflections", Value::Float(1.0), "");
+	world
+		.cvars
+		.var("r.occlusion", Value::Float(1.0), "");
+	world
+		.cvars
+		.var("r.reflections", Value::Float(1.0), "");
 	for (name, value) in [
 		("r.shadows", "false"),
 		("r.msaa", "1"),
@@ -291,7 +298,9 @@ fn golden_world() -> (World, Vec<MaterialId>) {
 		assert!(world.cvars.set(name, value), "`{name}` takes `{value}`");
 	}
 
-	let checker = world.textures.insert("checker", checker_texture());
+	let checker = world
+		.textures
+		.insert("checker", checker_texture());
 	let cutout = world.textures.insert("cutout", cutout_texture());
 
 	let mut ids = Vec::new();
@@ -310,7 +319,11 @@ fn golden_world() -> (World, Vec<MaterialId>) {
 		transform.position = place.position;
 		transform.scale = Vec3::new(
 			place.scale,
-			if matches!(place.mesh, MeshId::QUAD) { 1.0 } else { place.scale },
+			if matches!(place.mesh, MeshId::QUAD) {
+				1.0
+			} else {
+				place.scale
+			},
 			place.scale,
 		);
 		if let Some(rotation) = place.rotation {
@@ -318,13 +331,170 @@ fn golden_world() -> (World, Vec<MaterialId>) {
 		}
 
 		let entity = world.entities.spawn_at(transform);
-		world.entities.set_renderable(
-			entity,
-			Renderable::of(place.mesh, ids[place.material], place.tint),
-		);
+		world
+			.entities
+			.set_renderable(entity, Renderable::of(place.mesh, ids[place.material], place.tint));
 	}
 
 	(world, ids)
+}
+
+/// The shared construction with the directional shadows switched on and one
+/// tall occluder added. Everything before this entity is the same scene the
+/// pbr golden draws; the occluder exists so the cascade comparison is visible
+/// on a broad patch of floor rather than only under the objects themselves.
+fn shadow_world() -> World {
+	let (mut world, ids) = golden_world();
+	assert!(world.cvars.set("r.shadows", "true"), "r.shadows takes true");
+
+	let entity = world.entities.spawn_at(Transform {
+		position: Vec3::new(0.0, 0.4, 0.15),
+		rotation: Quat::IDENTITY,
+		scale: Vec3::new(0.35, 1.8, 0.35),
+	});
+	world
+		.entities
+		.set_renderable(entity, Renderable::of(MeshId::CUBE, ids[1], Vec3::ONE));
+
+	world
+}
+
+/// The shared construction again, staged so the local lights are the picture.
+///
+/// The sun travels straight up, which multiplies its term by nought on the
+/// floor and on every upward face, and the ambient is lowered to a whisper:
+/// what the camera sees is the lamp loop rather than the lighting the pbr
+/// golden already proves. Three lamps exercise the three answers the atlas
+/// can give - one tile for a cone, six for a point, and none for a lamp told
+/// not to cast - while the entities of the base scene give those maps real
+/// casters and receivers.
+fn lamp_world() -> World {
+	let (mut world, _) = golden_world();
+	assert!(world.cvars.set("r.shadows", "true"), "r.shadows takes true");
+	world.light = Vec3::Y;
+	world.ambient = Vec3::splat(0.03);
+	world.clear = Vec3::ZERO;
+
+	// the six-face point, low over the middle of the row so the cubes and
+	// spheres throw long shadows radially across the floor
+	let point = world.entities.spawn_at(Transform {
+		position: Vec3::new(0.1, 1.0, 0.6),
+		rotation: Quat::IDENTITY,
+		scale: Vec3::ONE,
+	});
+	world
+		.entities
+		.set_light(point, Light::point(Vec3::new(1.0, 0.72, 0.42), 6.0, 5.0));
+
+	// the one-face cone, cool and narrow enough to read as a cone. It is
+	// nearest the camera, so the allocator hands it tile nought and the point
+	// above tiles one through six rather than the trivial zero-based case.
+	let spot = world.entities.spawn_at(Transform {
+		position: Vec3::new(2.8, 2.8, 3.4),
+		rotation: Quat::from_rotation_x(-0.75),
+		scale: Vec3::ONE,
+	});
+	world
+		.entities
+		.set_light(spot, Light::spot(Vec3::new(0.35, 0.62, 1.0), 14.0, 7.0, 0.18, 0.55));
+
+	// a second point that lights everything in reach without casting: this is
+	// the control for the count-nought path in the shader's per-lamp loop
+	let fill = world.entities.spawn_at(Transform {
+		position: Vec3::new(-3.0, 1.2, 2.8),
+		rotation: Quat::IDENTITY,
+		scale: Vec3::ONE,
+	});
+	world.entities.set_light(
+		fill,
+		Light {
+			shadow: false,
+			..Light::point(Vec3::new(0.42, 0.58, 1.0), 2.5, 4.0)
+		},
+	);
+
+	world
+}
+
+/// The numbers of the lamp configuration, written next to its picture.
+fn write_lamp_numbers(world: &World) -> Result<(), String> {
+	let text = format!(
+		"size {} {}
+shadows true cascade_count 4 resolution 1024 distance 50 local_lamps 16 lamp_count 3
+camera {:?} target {:?} fov_y {}
+light {:?} ambient {:?} clear {:?}
+lamp 0 kind spot position {:?} rotation {:?} color {:?} intensity {} range {} inner {} outer {} shadow true
+lamp 1 kind point position {:?} rotation {:?} color {:?} intensity {} range {} shadow true
+lamp 2 kind point position {:?} rotation {:?} color {:?} intensity {} range {} shadow false
+view_projection {:08x?}
+",
+		SIZE.0,
+		SIZE.1,
+		world.camera.position,
+		world.camera.target,
+		world.camera.fov_y,
+		world.light,
+		world.ambient,
+		world.clear,
+		Vec3::new(2.8, 2.8, 3.4),
+		Quat::from_rotation_x(-0.75),
+		Vec3::new(0.35, 0.62, 1.0),
+		14.0,
+		7.0,
+		0.18,
+		0.55,
+		Vec3::new(0.1, 1.0, 0.6),
+		Quat::IDENTITY,
+		Vec3::new(1.0, 0.72, 0.42),
+		6.0,
+		5.0,
+		Vec3::new(-3.0, 1.2, 2.8),
+		Quat::IDENTITY,
+		Vec3::new(0.42, 0.58, 1.0),
+		2.5,
+		4.0,
+		world
+			.render_camera()
+			.view_projection(
+				f32::from(u16::try_from(SIZE.0).unwrap_or(u16::MAX))
+					/ f32::from(u16::try_from(SIZE.1).unwrap_or(u16::MAX))
+			)
+			.to_cols_array()
+			.map(f32::to_bits),
+	);
+	std::fs::write(format!("{GOLDEN_DIR}/scene_lamps.txt"), text)
+		.map_err(|error| format!("the lamp numbers write themselves: {error}"))
+}
+
+/// The numbers of the shadow configuration, written next to its picture.
+fn write_shadow_numbers(world: &World) -> Result<(), String> {
+	let text = format!(
+		"size {} {}
+shadows true cascade_count 4 resolution 1024 distance 50 local_lamps 0
+camera {:?} target {:?} fov_y {}
+light {:?}
+occluder position {:?} scale {:?} material smooth_red mesh cube
+view_projection {:08x?}
+",
+		SIZE.0,
+		SIZE.1,
+		world.camera.position,
+		world.camera.target,
+		world.camera.fov_y,
+		world.light,
+		Vec3::new(0.0, 0.4, 0.15),
+		Vec3::new(0.35, 1.8, 0.35),
+		world
+			.render_camera()
+			.view_projection(
+				f32::from(u16::try_from(SIZE.0).unwrap_or(u16::MAX))
+					/ f32::from(u16::try_from(SIZE.1).unwrap_or(u16::MAX))
+			)
+			.to_cols_array()
+			.map(f32::to_bits),
+	);
+	std::fs::write(format!("{GOLDEN_DIR}/scene_shadows.txt"), text)
+		.map_err(|error| format!("the shadow numbers write themselves: {error}"))
 }
 
 /// The numbers the scene is made of, written next to the picture so that the
@@ -356,13 +526,22 @@ fn write_numbers(world: &World, ids: &[MaterialId]) -> Result<(), String> {
 	let high = f32::from(u16::try_from(SIZE.1).unwrap_or(u16::MAX));
 	push(format!(
 		"view_projection {:08x?}",
-		world.render_camera().view_projection(wide / high).to_cols_array().map(f32::to_bits),
+		world
+			.render_camera()
+			.view_projection(wide / high)
+			.to_cols_array()
+			.map(f32::to_bits),
 	));
 
 	for (index, place) in layout().iter().enumerate() {
 		push(format!(
 			"entity {index} mesh {:?} material {:?} position {:?} scale {} rotation {:?} tint {:?}",
-			place.mesh, ids[place.material], place.position, place.scale, place.rotation, place.tint,
+			place.mesh,
+			ids[place.material],
+			place.position,
+			place.scale,
+			place.rotation,
+			place.tint,
 		));
 	}
 
@@ -376,56 +555,44 @@ fn write_numbers(world: &World, ids: &[MaterialId]) -> Result<(), String> {
 		.map_err(|error| format!("the numbers write themselves: {error}"))
 }
 
-fn main() -> ExitCode {
-	let gpu = match Gpu::open(Backends::VULKAN, None) {
-		| Ok(Some(gpu)) => gpu,
+/// The graphics adapter the goldens are drawn on, Vulkan before anything else.
+fn open_gpu() -> Result<Gpu, String> {
+	match Gpu::open(Backends::VULKAN, None) {
+		| Ok(Some(gpu)) => Ok(gpu),
 		| Ok(None) => match Gpu::open(colby_engine::gpu::backends(None), None) {
 			| Ok(Some(gpu)) => {
-				eprintln!("warning: no Vulkan adapter; the golden is being drawn on the default backend");
-				gpu
-			}
-			| Ok(None) => {
-				eprintln!("no graphics adapter at all");
-				return ExitCode::FAILURE;
-			}
-			| Err(error) => {
-				eprintln!("the default backend fails to open: {error}");
-				return ExitCode::FAILURE;
-			}
+				eprintln!(
+					"warning: no Vulkan adapter; the golden is being drawn on the default backend"
+				);
+				Ok(gpu)
+			},
+			| Ok(None) => Err("no graphics adapter at all".to_owned()),
+			| Err(error) => Err(format!("the default backend fails to open: {error}")),
 		},
-		| Err(error) => {
-			eprintln!("Vulkan fails to open: {error}");
-			return ExitCode::FAILURE;
-		}
-	};
-
-	let (mut world, ids) = golden_world();
-	let mut capture = match Capture::new(&gpu, SIZE.0, SIZE.1) {
-		| Ok(capture) => capture,
-		| Err(error) => {
-			eprintln!("the capture does not open: {error}");
-			return ExitCode::FAILURE;
-		}
-	};
-	let image = match capture.shoot(&mut world) {
-		| Ok(image) => image,
-		| Err(error) => {
-			eprintln!("the picture does not come back: {error}");
-			return ExitCode::FAILURE;
-		}
-	};
-
-	if let Err(error) = image.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_pbr.png"))) {
-		eprintln!("the picture is not written: {error}");
-		return ExitCode::FAILURE;
+		| Err(error) => Err(format!("Vulkan fails to open: {error}")),
 	}
+}
 
-	if let Err(error) = write_numbers(&world, &ids) {
-		eprintln!("{error}");
-		return ExitCode::FAILURE;
-	}
+/// One cold capture of one world, written under `stem`.
+///
+/// Every caller builds its own [`Capture`] rather than reusing one: the eye's
+/// first measurement of a scene is part of the golden being written, and a
+/// capture warmed by the scene before would write a different picture.
+fn write_capture(gpu: &Gpu, world: &mut World, stem: &str) -> Result<Image, String> {
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the {stem} capture does not open: {error}"))?;
+	let image = capture
+		.shoot(world)
+		.map_err(|error| format!("the {stem} picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/{stem}.png")))
+		.map_err(|error| format!("the {stem} picture is not written: {error}"))?;
 
-	// a handful of pixels as a quick fingerprint, for comparing runs at a glance
+	Ok(image)
+}
+
+/// A handful of pixels as a quick fingerprint, for comparing runs at a glance.
+fn fingerprint(image: &Image) {
 	let (width, height) = (image.width, image.height);
 	for (x, y) in [
 		(width / 2, height / 2),
@@ -435,7 +602,49 @@ fn main() -> ExitCode {
 	] {
 		println!("pixel {x},{y} = {:?}", image.pixel(x, y));
 	}
-	println!("wrote {GOLDEN_DIR}/scene_pbr.png and scene_pbr.txt");
+}
 
-	ExitCode::SUCCESS
+/// The materials and geometry golden, cold.
+fn write_pbr(gpu: &Gpu) -> Result<(), String> {
+	let (mut world, ids) = golden_world();
+	let image = write_capture(gpu, &mut world, "scene_pbr")?;
+	write_numbers(&world, &ids)?;
+	fingerprint(&image);
+
+	Ok(())
+}
+
+/// The cascade golden, cold.
+fn write_shadows(gpu: &Gpu) -> Result<(), String> {
+	let mut world = shadow_world();
+	write_capture(gpu, &mut world, "scene_shadows")?;
+	write_shadow_numbers(&world)
+}
+
+/// The local-lamp golden, cold.
+fn write_lamps(gpu: &Gpu) -> Result<(), String> {
+	let mut world = lamp_world();
+	write_capture(gpu, &mut world, "scene_lamps")?;
+	write_lamp_numbers(&world)
+}
+
+fn run() -> Result<(), String> {
+	let gpu = open_gpu()?;
+	write_pbr(&gpu)?;
+	write_shadows(&gpu)?;
+	write_lamps(&gpu)?;
+	println!(
+		"wrote {GOLDEN_DIR}/scene_pbr.png/txt, scene_shadows.png/txt and scene_lamps.png/txt"
+	);
+
+	Ok(())
+}
+
+fn main() -> ExitCode {
+	if let Err(error) = run() {
+		eprintln!("{error}");
+		ExitCode::FAILURE
+	} else {
+		ExitCode::SUCCESS
+	}
 }

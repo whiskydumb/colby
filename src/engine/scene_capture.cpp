@@ -62,6 +62,12 @@ namespace colby::engine {
 			return {std::cos(half), 0.0F, std::sin(half), 0.0F};
 		}
 
+		/// glam's `Quat::from_rotation_x`, with glm's w,x,y,z constructor order.
+		[[nodiscard]] Quat rotation_x(float angle) {
+			const float half = angle * 0.5F;
+			return {std::cos(half), std::sin(half), 0.0F, 0.0F};
+		}
+
 		/// where a shape of this scale rests on the floor, with rust's mul_add rounding.
 		[[nodiscard]] float rest(float scale) {
 			return std::fma(scale, 0.5F, -0.5F);
@@ -145,6 +151,61 @@ namespace colby::engine {
 		return scene;
 	}
 
+	SceneDescription shadow_scene_description() {
+		SceneDescription scene = golden_scene_description();
+		scene.shadows = true;
+		Transform transform = Transform::IDENTITY;
+		transform.position = Vec3(0.0F, 0.4F, 0.15F);
+		transform.scale = Vec3(0.35F, 1.8F, 0.35F);
+		scene.entities.push_back(SceneEntity{
+			.renderable = core::abi::Renderable::of(MeshId::CUBE, scene.materials.find("smooth_red"), Vec3(1.0F)),
+			.transform = transform,
+			.hidden = false,
+		});
+		return scene;
+	}
+
+	SceneDescription lamp_scene_description() {
+		using core::abi::Light;
+
+		SceneDescription scene = golden_scene_description();
+		scene.shadows = true;
+		scene.light = Vec3(0.0F, 1.0F, 0.0F);
+		scene.ambient = Vec3(0.03F);
+		scene.clear = Vec3(0.0F);
+
+		Transform point_transform = Transform::IDENTITY;
+		point_transform.position = Vec3(0.1F, 1.0F, 0.6F);
+		scene.entities.push_back(SceneEntity{
+			.renderable = core::abi::Renderable::NOTHING,
+			.transform = point_transform,
+			.hidden = false,
+			.light = Light::point(Vec3(1.0F, 0.72F, 0.42F), 6.0F, 5.0F),
+		});
+
+		Transform spot_transform = Transform::IDENTITY;
+		spot_transform.position = Vec3(2.8F, 2.8F, 3.4F);
+		spot_transform.rotation = rotation_x(-0.75F);
+		scene.entities.push_back(SceneEntity{
+			.renderable = core::abi::Renderable::NOTHING,
+			.transform = spot_transform,
+			.hidden = false,
+			.light = Light::spot(Vec3(0.35F, 0.62F, 1.0F), 14.0F, 7.0F, 0.18F, 0.55F),
+		});
+
+		Transform fill_transform = Transform::IDENTITY;
+		fill_transform.position = Vec3(-3.0F, 1.2F, 2.8F);
+		Light fill = Light::point(Vec3(0.42F, 0.58F, 1.0F), 2.5F, 4.0F);
+		fill.shadow = false;
+		scene.entities.push_back(SceneEntity{
+			.renderable = core::abi::Renderable::NOTHING,
+			.transform = fill_transform,
+			.hidden = false,
+			.light = fill,
+		});
+		return scene;
+	}
+
 	struct SceneCapture::Impl {
 		Gpu* gpu = nullptr;
 		std::uint32_t width = 0;
@@ -173,13 +234,14 @@ namespace colby::engine {
 
 	core::Result<std::unique_ptr<SceneCapture>> SceneCapture::create(Gpu& gpu,
 																	 const std::filesystem::path& scene_shader,
+																	 const std::filesystem::path& shadow_shader,
 																	 const std::filesystem::path& post_shader,
 																	 std::uint32_t width, std::uint32_t height) {
 		auto impl = std::make_unique<Impl>();
 		impl->gpu = &gpu;
 		impl->width = width;
 		impl->height = height;
-		auto scene = SceneRenderer::create(gpu, scene_shader, width, height);
+		auto scene = SceneRenderer::create(gpu, scene_shader, shadow_shader, width, height);
 		if (!scene) {
 			return std::unexpected(scene.error());
 		}

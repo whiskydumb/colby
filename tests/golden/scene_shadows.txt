@@ -1,0 +1,6 @@
+size 1280 720
+shadows true cascade_count 4 resolution 1024 distance 50 local_lamps 0
+camera Vec3(4.0, 4.0, 7.0) target Vec3(0.0, 0.0, 0.0) fov_y 0.9
+light Vec3(-0.5, -1.0, -0.35)
+occluder position Vec3(0.0, 0.4, 0.15) scale Vec3(0.35, 1.8, 0.35) material smooth_red mesh cube
+view_projection [3f8169ae, bee9b816, bee3ab5e, bee38e39, 00000000, 3fed5ef6, bee3ab5e, bee38e39, bf13e67e, bf4c8113, bf4735f3, bf471c72, 00000000, 00000000, 410e78a4, 41100000]

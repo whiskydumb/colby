@@ -1,0 +1,8 @@
+size 1280 720
+shadows true cascade_count 4 resolution 1024 distance 50 local_lamps 16 lamp_count 3
+camera Vec3(4.0, 4.0, 7.0) target Vec3(0.0, 0.0, 0.0) fov_y 0.9
+light Vec3(0.0, 1.0, 0.0) ambient Vec3(0.03, 0.03, 0.03) clear Vec3(0.0, 0.0, 0.0)
+lamp 0 kind spot position Vec3(2.8, 2.8, 3.4) rotation Quat(-0.36627254, 0.0, 0.0, 0.9305076) color Vec3(0.35, 0.62, 1.0) intensity 14 range 7 inner 0.18 outer 0.55 shadow true
+lamp 1 kind point position Vec3(0.1, 1.0, 0.6) rotation Quat(0.0, 0.0, 0.0, 1.0) color Vec3(1.0, 0.72, 0.42) intensity 6 range 5 shadow true
+lamp 2 kind point position Vec3(-3.0, 1.2, 2.8) rotation Quat(0.0, 0.0, 0.0, 1.0) color Vec3(0.42, 0.58, 1.0) intensity 2.5 range 4 shadow false
+view_projection [3f8169ae, bee9b816, bee3ab5e, bee38e39, 00000000, 3fed5ef6, bee3ab5e, bee38e39, bf13e67e, bf4c8113, bf4735f3, bf471c72, 00000000, 00000000, 410e78a4, 41100000]

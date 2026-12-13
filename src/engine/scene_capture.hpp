@@ -21,6 +21,12 @@ namespace colby::engine {
 	/// the checker and cutout textures, and the materials in registry order.
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription golden_scene_description();
 
+	/// the golden world plus one smooth-red occluder, exactly rust's `golden_shadow_scene`.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription shadow_scene_description();
+
+	/// the golden world restaged around three local lamps, exactly rust's lamp golden.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription lamp_scene_description();
+
 	/// a synchronous one-frame renderer of the whole hdr pipeline.
 	class COLBY_ENGINE_API SceneCapture {
 	public:
@@ -28,12 +34,13 @@ namespace colby::engine {
 		///
 		/// @param gpu - the device to build against
 		/// @param scene_shader - the offline-compiled scene shader module
+		/// @param shadow_shader - the offline-compiled shadow shader module
 		/// @param post_shader - the offline-compiled post shader module
 		/// @param width - the picture's width in texels
 		/// @param height - the picture's height in texels
 		[[nodiscard]] static core::Result<std::unique_ptr<SceneCapture>>
-		create(Gpu& gpu, const std::filesystem::path& scene_shader, const std::filesystem::path& post_shader,
-			   std::uint32_t width, std::uint32_t height);
+		create(Gpu& gpu, const std::filesystem::path& scene_shader, const std::filesystem::path& shadow_shader,
+			   const std::filesystem::path& post_shader, std::uint32_t width, std::uint32_t height);
 
 		SceneCapture(const SceneCapture&) = delete;
 		SceneCapture(SceneCapture&&) = delete;
