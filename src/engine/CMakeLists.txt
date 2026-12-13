@@ -19,6 +19,10 @@ add_library(
 		gpu.cpp
 		renderer.cpp
 		mesh_capture.cpp
+		brdf.cpp
+		post.cpp
+		scene.cpp
+		scene_capture.cpp
 		shader.cpp
 		vma.cpp
 )
@@ -49,5 +53,7 @@ colby_configure_target(colby_engine)
 add_slang_shader(colby_engine shaders/triangle.slang)
 add_slang_shader(colby_engine shaders/camera_cube.slang)
 add_slang_shader(colby_engine shaders/mesh_scene.slang)
+add_slang_shader(colby_engine shaders/post.slang)
+add_slang_shader(colby_engine shaders/scene.slang)
 
 add_subdirectory(tests)

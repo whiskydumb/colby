@@ -1,0 +1,59 @@
+#pragma once
+
+// one-shot offscreen rendering of the step-7a pbr golden scene through the
+// real scene and post passes.
+
+#include "core/error.hpp"
+#include "engine/api.hpp"
+#include "engine/mesh_capture.hpp"
+#include "engine/post.hpp"
+#include "engine/scene.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+
+namespace colby::engine {
+
+	class Gpu;
+
+	/// builds the exact rust `golden_scene` world: eight entities on the floor,
+	/// the checker and cutout textures, and the materials in registry order.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription golden_scene_description();
+
+	/// a synchronous one-frame renderer of the whole hdr pipeline.
+	class COLBY_ENGINE_API SceneCapture {
+	public:
+		/// creates the scene renderer, post chain and final srgb target.
+		///
+		/// @param gpu - the device to build against
+		/// @param scene_shader - the offline-compiled scene shader module
+		/// @param post_shader - the offline-compiled post shader module
+		/// @param width - the picture's width in texels
+		/// @param height - the picture's height in texels
+		[[nodiscard]] static core::Result<std::unique_ptr<SceneCapture>>
+		create(Gpu& gpu, const std::filesystem::path& scene_shader, const std::filesystem::path& post_shader,
+			   std::uint32_t width, std::uint32_t height);
+
+		SceneCapture(const SceneCapture&) = delete;
+		SceneCapture(SceneCapture&&) = delete;
+		SceneCapture& operator=(const SceneCapture&) = delete;
+		SceneCapture& operator=(SceneCapture&&) = delete;
+		~SceneCapture();
+
+		/// renders one cold frame and reads back tight rgba8 pixels.
+		///
+		/// @param scene - the world to draw
+		/// @param settings - the post-processing numbers to use
+		/// @param seconds - how long the frame was; a cold eye ignores it
+		[[nodiscard]] core::Result<CapturedImage>
+		render(const SceneDescription& scene, const PostSettings& settings = {}, float seconds = 1.0F / 60.0F);
+
+		struct Impl;
+
+	private:
+		explicit SceneCapture(std::unique_ptr<Impl> impl);
+		std::unique_ptr<Impl> impl_;
+	};
+
+} // namespace colby::engine

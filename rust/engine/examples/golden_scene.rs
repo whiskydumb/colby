@@ -1,0 +1,441 @@
+//! The step-7a golden scene, rendered once through the engine's real pipeline
+//! (HDR target, luminance meter, eye adaptation and ACES) and written to
+//! `tests/golden/scene_pbr.png`, with the numbers the scene is made of written
+//! to `tests/golden/scene_pbr.txt` beside it.
+//!
+//! **This is the picture the C++ port is diffed against, and nothing in it is
+//! there for looks.** Every entity exercises a corner of the mesh/PBR pass the
+//! port has to reproduce: the roughness sweep and the two metals pin the BRDF,
+//! the checkerboard pins texture sampling, the cutout pins the masked-alpha
+//! pipeline, the emissive block pins the glow added after all lighting, and
+//! the tinted cube pins the entity color multiplying the material's. The
+//! camera, the light and the ambient are the capture test's own.
+//!
+//! Run it twice and the two files are byte-identical: the eye opens already
+//! adapted on the first frame, so one cold frame is the whole story.
+
+use std::{path::Path, process::ExitCode};
+
+use colby_core::{
+	abi::{
+		Material, MeshId, Renderable, Texel, TextureData, Transform, World,
+		cvar::Value,
+		material::{Blend, MaterialId},
+	},
+	glam::{Quat, Vec3},
+};
+use colby_engine::{Capture, Gpu, wgpu::Backends};
+
+/// The size of the golden picture.
+const SIZE: (u32, u32) = (1280, 720);
+
+/// Where the picture and its numbers land, relative to this crate.
+const GOLDEN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/golden");
+
+/// A 4x4 checkerboard of two colors in sRGB, alpha everywhere one.
+fn checker_texture() -> TextureData {
+	let mut bytes = Vec::with_capacity(4 * 4 * 4);
+
+	for row in 0..4 {
+		for column in 0..4 {
+			let texel = if (row + column) % 2 == 0 {
+				// a warm cream
+				[0xE8, 0xD8, 0xB0, 0xFF]
+			} else {
+				// a deep blue
+				[0x30, 0x40, 0xA0, 0xFF]
+			};
+			bytes.extend_from_slice(&texel);
+		}
+	}
+
+	TextureData {
+		width: 4,
+		height: 4,
+		faces: 1,
+		texel: Texel::Rgba8Srgb,
+		levels: vec![bytes],
+	}
+}
+
+/// The same checkerboard with every other texel fully transparent, for the
+/// masked pipeline to cut out.
+fn cutout_texture() -> TextureData {
+	let mut checker = checker_texture();
+
+	for (index, byte) in checker.levels[0].iter_mut().enumerate() {
+		// every fourth byte is an alpha; the dark squares are holes
+		if index % 4 == 3 && (index / 4 + index / 4 / 4) % 2 == 1 {
+			*byte = 0;
+		}
+	}
+
+	checker
+}
+
+/// The materials the scene is built of, in the order they are inserted.
+fn materials() -> Vec<(&'static str, Material)> {
+	vec![
+		(
+			"floor",
+			Material {
+				base_color: Vec3::new(0.16, 0.17, 0.20),
+				roughness: 0.9,
+				..Material::DEFAULT
+			},
+		),
+		(
+			"smooth_red",
+			Material {
+				base_color: Vec3::new(0.8, 0.15, 0.1),
+				roughness: 0.1,
+				..Material::DEFAULT
+			},
+		),
+		(
+			"mid_green",
+			Material {
+				base_color: Vec3::new(0.15, 0.6, 0.2),
+				roughness: 0.5,
+				..Material::DEFAULT
+			},
+		),
+		(
+			"rough_blue",
+			Material {
+				base_color: Vec3::new(0.2, 0.3, 0.8),
+				roughness: 0.9,
+				..Material::DEFAULT
+			},
+		),
+		(
+			"gold",
+			Material {
+				base_color: Vec3::new(0.9, 0.7, 0.25),
+				metallic: 1.0,
+				roughness: 0.15,
+				..Material::DEFAULT
+			},
+		),
+		(
+			"steel",
+			Material {
+				base_color: Vec3::new(0.75, 0.78, 0.82),
+				metallic: 1.0,
+				roughness: 0.5,
+				..Material::DEFAULT
+			},
+		),
+		(
+			"checker",
+			Material {
+				roughness: 0.5,
+				// tiled twice across a face, so the uv scale is exercised too
+				uv_scale: colby_core::glam::Vec2::splat(2.0),
+				// the picture itself is filled in once the texture is registered
+				..Material::DEFAULT
+			},
+		),
+		(
+			"cutout",
+			Material {
+				roughness: 0.6,
+				blend: Blend::Mask,
+				..Material::DEFAULT
+			},
+		),
+		(
+			"emissive",
+			Material {
+				base_color: Vec3::new(0.05, 0.05, 0.06),
+				roughness: 0.8,
+				emissive: Vec3::new(1.0, 0.6, 0.2),
+				emissive_strength: 3.0,
+				..Material::DEFAULT
+			},
+		),
+	]
+}
+
+/// One entity of the scene: which mesh, which material, where, and how big.
+struct Place {
+	mesh: MeshId,
+	material: usize,
+	position: Vec3,
+	scale: f32,
+	rotation: Option<Quat>,
+	tint: Vec3,
+}
+
+/// What is placed where. The floor apart, everything sits on it: a shape of
+/// scale `s` is half a unit tall at its middle, so its center rests at
+/// `-0.5 + s * 0.5`.
+fn layout() -> Vec<Place> {
+	let rest = |scale: f32| scale.mul_add(0.5, -0.5);
+
+	vec![
+		Place {
+			mesh: MeshId::QUAD,
+			material: 0,
+			position: Vec3::new(0.0, -0.5, 0.0),
+			scale: 14.0,
+			rotation: None,
+			tint: Vec3::ONE,
+		},
+		// the roughness sweep, dielectrics left to right: 0.1, 0.5, 0.9
+		Place {
+			mesh: MeshId::CUBE,
+			material: 1,
+			position: Vec3::new(-2.6, rest(0.8), -1.2),
+			scale: 0.8,
+			rotation: None,
+			tint: Vec3::ONE,
+		},
+		Place {
+			mesh: MeshId::CUBE,
+			material: 2,
+			position: Vec3::new(-0.9, rest(0.8), -1.2),
+			scale: 0.8,
+			rotation: None,
+			tint: Vec3::ONE,
+		},
+		// the tinted one: the entity's color multiplies the material's
+		Place {
+			mesh: MeshId::CUBE,
+			material: 3,
+			position: Vec3::new(0.8, rest(0.8), -1.2),
+			scale: 0.8,
+			rotation: None,
+			tint: Vec3::new(1.0, 0.9, 0.85),
+		},
+		// two metals: smooth gold, middling steel
+		Place {
+			mesh: MeshId::SPHERE,
+			material: 4,
+			position: Vec3::new(2.5, rest(0.8), -1.0),
+			scale: 0.8,
+			rotation: None,
+			tint: Vec3::ONE,
+		},
+		Place {
+			mesh: MeshId::SPHERE,
+			material: 5,
+			position: Vec3::new(-1.8, rest(0.7), 1.0),
+			scale: 0.7,
+			rotation: None,
+			tint: Vec3::ONE,
+		},
+		// the textured cube, turned so a sampled edge catches the light
+		Place {
+			mesh: MeshId::CUBE,
+			material: 6,
+			position: Vec3::new(0.2, rest(0.8), 1.2),
+			scale: 0.8,
+			rotation: Some(Quat::from_rotation_y(0.6)),
+			tint: Vec3::ONE,
+		},
+		// the cutout: holes the masked pipeline throws away
+		Place {
+			mesh: MeshId::CUBE,
+			material: 7,
+			position: Vec3::new(2.2, rest(0.8), 1.4),
+			scale: 0.8,
+			rotation: None,
+			tint: Vec3::ONE,
+		},
+		// the glow: light a surface gives off, added after everything. Out in
+		// front of the row, where nothing stands between it and the camera
+		Place {
+			mesh: MeshId::CUBE,
+			material: 8,
+			position: Vec3::new(-0.6, rest(0.35), 2.6),
+			scale: 0.35,
+			rotation: Some(Quat::from_rotation_y(0.4)),
+			tint: Vec3::ONE,
+		},
+	]
+}
+
+/// The world exactly as the golden picture sees it, and the materials as they
+/// were registered.
+///
+/// **The post chain is the default one** - ACES over auto exposure - which is
+/// the point of the slice. What is turned off is what the slice does not port:
+/// shadows, the occlusion and reflection passes, and multisampling. Everything
+/// else is the renderer as it ships.
+fn golden_world() -> (World, Vec<MaterialId>) {
+	let mut world = World::new();
+
+	// the capture test's own stage: a light traveling down and to one side,
+	// a quarter of it arriving from everywhere, and a dark blue-black clear
+	world.light = Vec3::new(-0.5, -1.0, -0.35);
+	world.ambient = Vec3::splat(0.22);
+	world.clear = Vec3::new(0.04, 0.05, 0.07);
+	world.camera.position = Vec3::new(4.0, 4.0, 7.0);
+	world.camera.target = Vec3::ZERO;
+	world.camera.fov_y = 0.9;
+
+	// what this slice does not port; everything else is as it ships. Registered
+	// with the shipping defaults and then set, so that the values are touched:
+	// a variable somebody moved is never quietly re-registered back over.
+	world.cvars.var("r.shadows", Value::Bool(true), "");
+	world.cvars.var("r.msaa", Value::Float(4.0), "");
+	world.cvars.var("r.occlusion", Value::Float(1.0), "");
+	world.cvars.var("r.reflections", Value::Float(1.0), "");
+	for (name, value) in [
+		("r.shadows", "false"),
+		("r.msaa", "1"),
+		("r.occlusion", "0"),
+		("r.reflections", "0"),
+	] {
+		assert!(world.cvars.set(name, value), "`{name}` takes `{value}`");
+	}
+
+	let checker = world.textures.insert("checker", checker_texture());
+	let cutout = world.textures.insert("cutout", cutout_texture());
+
+	let mut ids = Vec::new();
+	for (name, material) in materials() {
+		ids.push(world.materials.insert(name, material));
+	}
+	if let Some(material) = world.materials.get_mut(ids[6]) {
+		material.albedo = checker;
+	}
+	if let Some(material) = world.materials.get_mut(ids[7]) {
+		material.albedo = cutout;
+	}
+
+	for place in layout() {
+		let mut transform = Transform::IDENTITY;
+		transform.position = place.position;
+		transform.scale = Vec3::new(
+			place.scale,
+			if matches!(place.mesh, MeshId::QUAD) { 1.0 } else { place.scale },
+			place.scale,
+		);
+		if let Some(rotation) = place.rotation {
+			transform.rotation = rotation;
+		}
+
+		let entity = world.entities.spawn_at(transform);
+		world.entities.set_renderable(
+			entity,
+			Renderable::of(place.mesh, ids[place.material], place.tint),
+		);
+	}
+
+	(world, ids)
+}
+
+/// The numbers the scene is made of, written next to the picture so that the
+/// C++ harness can be checked against them field by field.
+fn write_numbers(world: &World, ids: &[MaterialId]) -> Result<(), String> {
+	let mut text = String::new();
+
+	let push = &mut |line: String| {
+		text.push_str(&line);
+		text.push('\n');
+	};
+
+	push(format!("size {} {}", SIZE.0, SIZE.1));
+	push(format!(
+		"camera position {:?} target {:?} up {:?} fov_y {} near {} far {}",
+		world.camera.position,
+		world.camera.target,
+		world.camera.up,
+		world.camera.fov_y,
+		world.camera.near,
+		world.camera.far,
+	));
+	push(format!("light {:?}", world.light));
+	push(format!("ambient {:?}", world.ambient));
+	push(format!("clear {:?}", world.clear));
+	push(format!("post {:?}", world.post));
+	// both sizes are well inside u16, so the conversion loses nothing
+	let wide = f32::from(u16::try_from(SIZE.0).unwrap_or(u16::MAX));
+	let high = f32::from(u16::try_from(SIZE.1).unwrap_or(u16::MAX));
+	push(format!(
+		"view_projection {:08x?}",
+		world.render_camera().view_projection(wide / high).to_cols_array().map(f32::to_bits),
+	));
+
+	for (index, place) in layout().iter().enumerate() {
+		push(format!(
+			"entity {index} mesh {:?} material {:?} position {:?} scale {} rotation {:?} tint {:?}",
+			place.mesh, ids[place.material], place.position, place.scale, place.rotation, place.tint,
+		));
+	}
+
+	for (index, id) in ids.iter().enumerate() {
+		if let Some(material) = world.materials.get(*id) {
+			push(format!("material {index} {material:?}"));
+		}
+	}
+
+	std::fs::write(format!("{GOLDEN_DIR}/scene_pbr.txt"), text)
+		.map_err(|error| format!("the numbers write themselves: {error}"))
+}
+
+fn main() -> ExitCode {
+	let gpu = match Gpu::open(Backends::VULKAN, None) {
+		| Ok(Some(gpu)) => gpu,
+		| Ok(None) => match Gpu::open(colby_engine::gpu::backends(None), None) {
+			| Ok(Some(gpu)) => {
+				eprintln!("warning: no Vulkan adapter; the golden is being drawn on the default backend");
+				gpu
+			}
+			| Ok(None) => {
+				eprintln!("no graphics adapter at all");
+				return ExitCode::FAILURE;
+			}
+			| Err(error) => {
+				eprintln!("the default backend fails to open: {error}");
+				return ExitCode::FAILURE;
+			}
+		},
+		| Err(error) => {
+			eprintln!("Vulkan fails to open: {error}");
+			return ExitCode::FAILURE;
+		}
+	};
+
+	let (mut world, ids) = golden_world();
+	let mut capture = match Capture::new(&gpu, SIZE.0, SIZE.1) {
+		| Ok(capture) => capture,
+		| Err(error) => {
+			eprintln!("the capture does not open: {error}");
+			return ExitCode::FAILURE;
+		}
+	};
+	let image = match capture.shoot(&mut world) {
+		| Ok(image) => image,
+		| Err(error) => {
+			eprintln!("the picture does not come back: {error}");
+			return ExitCode::FAILURE;
+		}
+	};
+
+	if let Err(error) = image.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_pbr.png"))) {
+		eprintln!("the picture is not written: {error}");
+		return ExitCode::FAILURE;
+	}
+
+	if let Err(error) = write_numbers(&world, &ids) {
+		eprintln!("{error}");
+		return ExitCode::FAILURE;
+	}
+
+	// a handful of pixels as a quick fingerprint, for comparing runs at a glance
+	let (width, height) = (image.width, image.height);
+	for (x, y) in [
+		(width / 2, height / 2),
+		(width / 4, height / 4),
+		(width * 3 / 4, height / 3),
+		(width / 8, height * 7 / 8),
+	] {
+		println!("pixel {x},{y} = {:?}", image.pixel(x, y));
+	}
+	println!("wrote {GOLDEN_DIR}/scene_pbr.png and scene_pbr.txt");
+
+	ExitCode::SUCCESS
+}

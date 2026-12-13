@@ -1,0 +1,293 @@
+#include "engine/scene_capture.hpp"
+
+#include "engine/gpu.hpp"
+#include "engine/vma_raii.hpp"
+#include "engine/vulkan_util.hpp"
+
+#include <vk_mem_alloc.h>
+
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace colby::engine {
+	namespace {
+		using core::Quat;
+		using core::Vec2;
+		using core::Vec3;
+		using core::abi::Blend;
+		using core::abi::Material;
+		using core::abi::MaterialId;
+		using core::abi::MeshId;
+		using core::abi::Texel;
+		using core::abi::TextureData;
+		using core::abi::Transform;
+
+		/// a 4x4 checkerboard of two colors in srgb, alpha everywhere one.
+		[[nodiscard]] TextureData checker_texture() {
+			TextureData held;
+			held.width = 4;
+			held.height = 4;
+			held.faces = 1;
+			held.texel = Texel::Rgba8Srgb;
+			held.levels.clear();
+			held.levels.emplace_back();
+			held.levels.front().reserve(static_cast<std::size_t>(4) * 4 * 4);
+			for (std::uint32_t row = 0; row < 4; ++row) {
+				for (std::uint32_t column = 0; column < 4; ++column) {
+					const std::array<std::uint8_t, 4> texel = (row + column) % 2 == 0 ?
+																  std::array<std::uint8_t, 4>{0xE8, 0xD8, 0xB0, 0xFF} :
+																  std::array<std::uint8_t, 4>{0x30, 0x40, 0xA0, 0xFF};
+					held.levels.front().insert(held.levels.front().end(), texel.begin(), texel.end());
+				}
+			}
+			return held;
+		}
+
+		/// the checkerboard with every other texel fully transparent.
+		[[nodiscard]] TextureData cutout_texture() {
+			TextureData held = checker_texture();
+			for (std::size_t index = 0; index < held.levels[0].size(); ++index) {
+				if (index % 4 == 3 && ((index / 4) + ((index / 4) / 4)) % 2 == 1) {
+					held.levels[0][index] = 0;
+				}
+			}
+			return held;
+		}
+
+		/// glam's `Quat::from_rotation_y`, with glm's w,x,y,z constructor order.
+		[[nodiscard]] Quat rotation_y(float angle) {
+			const float half = angle * 0.5F;
+			return {std::cos(half), 0.0F, std::sin(half), 0.0F};
+		}
+
+		/// where a shape of this scale rests on the floor, with rust's mul_add rounding.
+		[[nodiscard]] float rest(float scale) {
+			return std::fma(scale, 0.5F, -0.5F);
+		}
+
+		void place(SceneDescription& scene, MeshId mesh, MaterialId material, const Vec3& position, float scale,
+				   bool flat, const Vec3& tint, bool rotate = false, float rotation = 0.0F) {
+			Transform transform = Transform::IDENTITY;
+			transform.position = position;
+			transform.scale = Vec3(scale, flat ? 1.0F : scale, scale);
+			if (rotate) {
+				transform.rotation = rotation_y(rotation);
+			}
+			scene.entities.push_back(SceneEntity{
+				.renderable = core::abi::Renderable::of(mesh, material, tint),
+				.transform = transform,
+				.hidden = false,
+			});
+		}
+	} // namespace
+
+	SceneDescription golden_scene_description() {
+		SceneDescription scene;
+		scene.light = Vec3(-0.5F, -1.0F, -0.35F);
+		scene.ambient = Vec3(0.22F);
+		scene.clear = Vec3(0.04F, 0.05F, 0.07F);
+		scene.camera.position = Vec3(4.0F, 4.0F, 7.0F);
+		scene.camera.target = Vec3(0.0F);
+		scene.camera.up = Vec3(0.0F, 1.0F, 0.0F);
+		scene.camera.fov_y = 0.9F;
+		scene.camera.near = 0.1F;
+		scene.camera.far = 200.0F;
+
+		const auto checker = scene.textures.insert("checker", checker_texture());
+		const auto cutout = scene.textures.insert("cutout", cutout_texture());
+		std::vector<MaterialId> ids;
+		const auto material = [](const Vec3& color, float metallic, float roughness) {
+			Material held = Material::DEFAULT;
+			held.base_color = color;
+			held.metallic = metallic;
+			held.roughness = roughness;
+			return held;
+		};
+		ids.push_back(scene.materials.insert("floor", material(Vec3(0.16F, 0.17F, 0.20F), 0.0F, 0.9F)));
+		ids.push_back(scene.materials.insert("smooth_red", material(Vec3(0.8F, 0.15F, 0.1F), 0.0F, 0.1F)));
+		ids.push_back(scene.materials.insert("mid_green", material(Vec3(0.15F, 0.6F, 0.2F), 0.0F, 0.5F)));
+		ids.push_back(scene.materials.insert("rough_blue", material(Vec3(0.2F, 0.3F, 0.8F), 0.0F, 0.9F)));
+		ids.push_back(scene.materials.insert("gold", material(Vec3(0.9F, 0.7F, 0.25F), 1.0F, 0.15F)));
+		ids.push_back(scene.materials.insert("steel", material(Vec3(0.75F, 0.78F, 0.82F), 1.0F, 0.5F)));
+		Material checkered = Material::DEFAULT;
+		checkered.roughness = 0.5F;
+		checkered.uv_scale = Vec2(2.0F);
+		ids.push_back(scene.materials.insert("checker", checkered));
+		Material masked = Material::DEFAULT;
+		masked.roughness = 0.6F;
+		masked.blend = Blend::Mask;
+		ids.push_back(scene.materials.insert("cutout", masked));
+		Material emissive = Material::DEFAULT;
+		emissive.base_color = Vec3(0.05F, 0.05F, 0.06F);
+		emissive.roughness = 0.8F;
+		emissive.emissive = Vec3(1.0F, 0.6F, 0.2F);
+		emissive.emissive_strength = 3.0F;
+		ids.push_back(scene.materials.insert("emissive", emissive));
+		if (Material* held = scene.materials.get_mut(ids[6])) {
+			held->albedo = checker;
+		}
+		if (Material* held = scene.materials.get_mut(ids[7])) {
+			held->albedo = cutout;
+		}
+
+		const Vec3 one(1.0F);
+		place(scene, MeshId::QUAD, ids[0], Vec3(0.0F, -0.5F, 0.0F), 14.0F, true, one);
+		place(scene, MeshId::CUBE, ids[1], Vec3(-2.6F, rest(0.8F), -1.2F), 0.8F, false, one);
+		place(scene, MeshId::CUBE, ids[2], Vec3(-0.9F, rest(0.8F), -1.2F), 0.8F, false, one);
+		place(scene, MeshId::CUBE, ids[3], Vec3(0.8F, rest(0.8F), -1.2F), 0.8F, false, Vec3(1.0F, 0.9F, 0.85F));
+		place(scene, MeshId::SPHERE, ids[4], Vec3(2.5F, rest(0.8F), -1.0F), 0.8F, false, one);
+		place(scene, MeshId::SPHERE, ids[5], Vec3(-1.8F, rest(0.7F), 1.0F), 0.7F, false, one);
+		place(scene, MeshId::CUBE, ids[6], Vec3(0.2F, rest(0.8F), 1.2F), 0.8F, false, one, true, 0.6F);
+		place(scene, MeshId::CUBE, ids[7], Vec3(2.2F, rest(0.8F), 1.4F), 0.8F, false, one);
+		place(scene, MeshId::CUBE, ids[8], Vec3(-0.6F, rest(0.35F), 2.6F), 0.35F, false, one, true, 0.4F);
+		return scene;
+	}
+
+	struct SceneCapture::Impl {
+		Gpu* gpu = nullptr;
+		std::uint32_t width = 0;
+		std::uint32_t height = 0;
+		std::unique_ptr<SceneRenderer> scene;
+		std::unique_ptr<PostChain> post;
+		VmaImage final;
+		detail::UniqueHandle<VkImageView> final_view;
+		VmaBuffer readback;
+		VkCommandPool command_pool = VK_NULL_HANDLE;
+		VkCommandBuffer command = VK_NULL_HANDLE;
+		VkImageLayout final_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+		Impl() = default;
+		Impl(const Impl&) = delete;
+		Impl(Impl&&) = delete;
+		Impl& operator=(const Impl&) = delete;
+		Impl& operator=(Impl&&) = delete;
+
+		~Impl() {
+			if (gpu != nullptr && command_pool != VK_NULL_HANDLE) {
+				vkDestroyCommandPool(gpu->device(), command_pool, nullptr);
+			}
+		}
+	};
+
+	core::Result<std::unique_ptr<SceneCapture>> SceneCapture::create(Gpu& gpu,
+																	 const std::filesystem::path& scene_shader,
+																	 const std::filesystem::path& post_shader,
+																	 std::uint32_t width, std::uint32_t height) {
+		auto impl = std::make_unique<Impl>();
+		impl->gpu = &gpu;
+		impl->width = width;
+		impl->height = height;
+		auto scene = SceneRenderer::create(gpu, scene_shader, width, height);
+		if (!scene) {
+			return std::unexpected(scene.error());
+		}
+		impl->scene = std::move(*scene);
+		auto post = PostChain::create(gpu, post_shader, width, height, VK_FORMAT_R8G8B8A8_SRGB);
+		if (!post) {
+			return std::unexpected(post.error());
+		}
+		impl->post = std::move(*post);
+		auto final = vma_detail::image(gpu.allocator(), width, height, VK_FORMAT_R8G8B8A8_SRGB,
+									   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+										   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+									   "creating the scene capture target");
+		if (!final) {
+			return std::unexpected(final.error());
+		}
+		impl->final = std::move(*final);
+		auto final_view =
+			vma_detail::view(gpu.device(), impl->final.get(), VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_ASPECT_COLOR_BIT);
+		if (!final_view) {
+			return std::unexpected(final_view.error());
+		}
+		impl->final_view = std::move(*final_view);
+		const std::size_t bytes = static_cast<std::size_t>(width) * height * 4U;
+		auto readback = vma_detail::buffer(gpu.allocator(), nullptr, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+										   "creating the scene capture readback");
+		if (!readback) {
+			return std::unexpected(readback.error());
+		}
+		impl->readback = std::move(*readback);
+		VkCommandPoolCreateInfo pool{};
+		pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+		pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+		pool.queueFamilyIndex = gpu.graphics_family();
+		if (const VkResult result = vkCreateCommandPool(gpu.device(), &pool, nullptr, &impl->command_pool);
+			result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("creating the scene capture command pool", result));
+		}
+		VkCommandBufferAllocateInfo allocate{};
+		allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		allocate.commandPool = impl->command_pool;
+		allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		allocate.commandBufferCount = 1;
+		if (const VkResult result = vkAllocateCommandBuffers(gpu.device(), &allocate, &impl->command);
+			result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("allocating the scene capture command buffer", result));
+		}
+		return std::unique_ptr<SceneCapture>(new SceneCapture(std::move(impl)));
+	}
+
+	SceneCapture::SceneCapture(std::unique_ptr<Impl> impl): impl_(std::move(impl)) { }
+	SceneCapture::~SceneCapture() = default;
+
+	core::Result<CapturedImage> SceneCapture::render(const SceneDescription& scene, const PostSettings& settings,
+													 float seconds) {
+		Impl& impl = *impl_;
+		if (auto drawn = impl.scene->render(scene, *impl.post); !drawn) {
+			return std::unexpected(drawn.error());
+		}
+		if (auto resolved =
+				impl.post->resolve(impl.final.get(), impl.final_view.get(), settings, seconds, impl.final_layout);
+			!resolved) {
+			return std::unexpected(resolved.error());
+		}
+		impl.final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+		if (const VkResult result = vkResetCommandBuffer(impl.command, 0); result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("resetting the scene capture copy", result));
+		}
+		VkCommandBufferBeginInfo begin{};
+		begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		if (const VkResult result = vkBeginCommandBuffer(impl.command, &begin); result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("beginning the scene capture copy", result));
+		}
+		vkutil::image_barrier(impl.command, impl.final.get(), VK_IMAGE_ASPECT_COLOR_BIT,
+							  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+							  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+							  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+		VkBufferImageCopy copy{};
+		copy.imageSubresource = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.mipLevel = 0,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		};
+		copy.imageExtent = {.width = impl.width, .height = impl.height, .depth = 1};
+		vkCmdCopyImageToBuffer(impl.command, impl.final.get(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+							   impl.readback.get(), 1, &copy);
+		if (const VkResult result = vkEndCommandBuffer(impl.command); result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("ending the scene capture copy", result));
+		}
+		if (auto submitted =
+				vkutil::submit_and_wait(impl.gpu->graphics_queue(), impl.command, "submitting the scene capture copy");
+			!submitted) {
+			return std::unexpected(submitted.error());
+		}
+		impl.final_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		const std::size_t bytes = static_cast<std::size_t>(impl.width) * impl.height * 4U;
+		void* mapped = nullptr;
+		if (const VkResult result = vmaMapMemory(impl.gpu->allocator(), impl.readback.allocation(), &mapped);
+			result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("mapping the scene capture readback", result));
+		}
+		CapturedImage out{.width = impl.width, .height = impl.height, .pixels = std::vector<std::uint8_t>(bytes)};
+		std::memcpy(out.pixels.data(), mapped, bytes);
+		vmaUnmapMemory(impl.gpu->allocator(), impl.readback.allocation());
+		return out;
+	}
+
+} // namespace colby::engine

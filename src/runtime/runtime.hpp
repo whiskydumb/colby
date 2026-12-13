@@ -13,8 +13,8 @@ namespace colby::runtime {
 	///
 	/// `--frames N` is a bounded windowed smoke run, `--resize-stress`
 	/// exercises swapchain recreation, `--mesh-diff` keeps the offline mesh
-	/// control, and `--steps N` runs the deterministic input digest without a
-	/// window or GPU. otherwise the window runs until close or Escape.
+	/// control, `--scene-diff` keeps the offline pbr scene control, and `--steps N` runs the deterministic input digest
+	/// without a window or GPU. otherwise the window runs until close or Escape.
 	///
 	/// @param arguments - command line words without the executable name
 	/// @return ok after a clean shutdown, or the first failure

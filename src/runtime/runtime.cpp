@@ -8,6 +8,7 @@
 #include "engine/engine.hpp"
 #include "engine/gpu.hpp"
 #include "engine/mesh_capture.hpp"
+#include "engine/scene_capture.hpp"
 #include "physics/simulation.hpp"
 #include "runtime/digest.hpp"
 #include "runtime/input.hpp"
@@ -41,6 +42,7 @@ namespace colby::runtime {
 		constexpr std::string_view FRAMES_FLAG = "--frames";
 		constexpr std::string_view RESIZE_STRESS_FLAG = "--resize-stress";
 		constexpr std::string_view MESH_DIFF_FLAG = "--mesh-diff";
+		constexpr std::string_view SCENE_DIFF_FLAG = "--scene-diff";
 		constexpr std::string_view STEPS_FLAG = "--steps";
 
 		struct Options {
@@ -48,6 +50,7 @@ namespace colby::runtime {
 			std::uint32_t frames = 0;
 			bool resize_stress = false;
 			bool mesh_diff = false;
+			bool scene_diff = false;
 			bool steps_mode = false;
 			std::uint32_t steps = 0;
 		};
@@ -82,6 +85,11 @@ namespace colby::runtime {
 
 				if (word == MESH_DIFF_FLAG) {
 					options.mesh_diff = true;
+					continue;
+				}
+
+				if (word == SCENE_DIFF_FLAG) {
+					options.scene_diff = true;
 					continue;
 				}
 
@@ -326,6 +334,73 @@ namespace colby::runtime {
 			return {};
 		}
 
+		[[nodiscard]] core::Result<> scene_diff() {
+			const std::filesystem::path golden_path = std::filesystem::path("tests") / "golden" / "scene_pbr.png";
+			std::vector<std::uint8_t> expected_pixels;
+			unsigned width = 0;
+			unsigned height = 0;
+			if (const unsigned error = lodepng::decode(expected_pixels, width, height, golden_path.string());
+				error != 0) {
+				return std::unexpected(
+					core::Error::asset(std::format("{}: {}", golden_path.string(), lodepng_error_text(error))));
+			}
+			if (!SDL_Init(SDL_INIT_VIDEO)) {
+				return std::unexpected(sdl_error("initializing SDL video"));
+			}
+			COLBY_DEFER(SDL_Quit());
+			auto gpu_result = engine::Gpu::open(nullptr);
+			if (!gpu_result) {
+				return std::unexpected(gpu_result.error());
+			}
+			std::unique_ptr<engine::Gpu> const gpu = std::move(*gpu_result);
+			const auto scene_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "scene.spv";
+			const auto post_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "post.spv";
+			auto capture_result = engine::SceneCapture::create(*gpu, scene_shader, post_shader, width, height);
+			if (!capture_result) {
+				return std::unexpected(capture_result.error());
+			}
+			std::unique_ptr<engine::SceneCapture> const capture = std::move(*capture_result);
+			const engine::SceneDescription scene = engine::golden_scene_description();
+			auto actual_result = capture->render(scene);
+			if (!actual_result) {
+				return std::unexpected(actual_result.error());
+			}
+			const engine::CapturedImage& actual = *actual_result;
+			static_cast<void>(lodepng::encode("scene_pbr_actual.png", actual.pixels, actual.width, actual.height));
+			if (actual.width != width || actual.height != height || actual.pixels.size() != expected_pixels.size()) {
+				return std::unexpected(core::Error::graphics("the scene capture size does not match the golden"));
+			}
+			std::vector<std::uint8_t> diff(expected_pixels.size());
+			std::size_t differing = 0;
+			std::uint32_t maximum = 0;
+			for (std::size_t at = 0; at < expected_pixels.size(); at += 4) {
+				bool changed = false;
+				for (std::size_t channel = 0; channel < 4; ++channel) {
+					const int delta = std::abs(static_cast<int>(actual.pixels[at + channel]) -
+											   static_cast<int>(expected_pixels[at + channel]));
+					maximum = std::max<std::uint32_t>(maximum, static_cast<std::uint32_t>(delta));
+					changed = changed || delta != 0;
+					diff[at + channel] = static_cast<std::uint8_t>(std::min(255, delta * 16));
+				}
+				diff[at + 3] = 255;
+				differing += changed ? 1U : 0U;
+			}
+			static_cast<void>(lodepng::encode("scene_pbr_diff.png", diff, width, height));
+			const std::size_t pixels = static_cast<std::size_t>(width) * height;
+			const bool pass = maximum <= 3 && differing * 1000 < pixels;
+			std::cout << std::format(
+				"scene diff: differing_pixels={} max_channel_delta={} threshold_pixels<={} result={}\n", differing,
+				maximum, ((pixels + 999) / 1000) - 1, pass ? "pass" : "fail");
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			if (!pass) {
+				return std::unexpected(
+					core::Error::graphics("the scene capture differs from the golden beyond tolerance"));
+			}
+			return {};
+		}
+
 	} // namespace
 
 	core::Result<> run(const std::vector<std::string>& arguments) {
@@ -336,6 +411,9 @@ namespace colby::runtime {
 		const Options options = *parsed;
 		if (options.mesh_diff) {
 			return mesh_diff();
+		}
+		if (options.scene_diff) {
+			return scene_diff();
 		}
 
 		if (options.steps_mode) {

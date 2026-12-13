@@ -1,0 +1,1302 @@
+#include "engine/scene.hpp"
+
+#include "core/half.hpp"
+#include "engine/brdf.hpp"
+#include "engine/gpu.hpp"
+#include "engine/post.hpp"
+#include "engine/shader.hpp"
+#include "engine/vma_raii.hpp"
+#include "engine/vulkan_util.hpp"
+
+#include <vk_mem_alloc.h>
+
+#include <algorithm>
+#include <array>
+#include <cfloat>
+#include <cmath>
+#include <cstring>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace colby::engine {
+	namespace {
+		using core::Mat4;
+		using core::Result;
+		using core::Vec3;
+		using core::Vec4;
+		using core::abi::Blend;
+		using core::abi::Material;
+		using core::abi::MaterialId;
+		using core::abi::MeshData;
+		using core::abi::MeshId;
+		using core::abi::PaintVertex;
+		using core::abi::Texel;
+		using core::abi::TextureData;
+		using core::abi::TextureId;
+		using core::abi::Wrap;
+
+		constexpr std::uint32_t CASCADES = 4;
+		constexpr std::uint32_t LOCAL_TILES = 16;
+		constexpr std::uint32_t MAX_LAMPS = 32;
+		constexpr std::uint32_t MAX_DECALS = 32;
+		constexpr std::uint32_t FINISH_UNLIT = 1;
+		constexpr std::uint32_t FINISH_OCCLUSION_UV2 = 2;
+		constexpr std::uint32_t FINISH_GLOW_UV2 = 4;
+		constexpr float CULL_SLACK = 1.0e-4F;
+
+// exact vulkan/abi layouts and one result-moving helper are deliberately
+// written in the shape the api and the shader use.
+// NOLINTBEGIN(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays,cppcoreguidelines-pro-bounds-array-to-pointer-decay)
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define COLBY_SCENE_TAKE(field, expression)        \
+	do {                                           \
+		auto held_ = (expression);                 \
+		if (!held_) {                              \
+			return std::unexpected(held_.error()); \
+		}                                          \
+		(field) = std::move(*held_);               \
+	} while (false)
+
+		struct Tile {
+			float bounds[4]{};
+			float place[4]{};
+		};
+		struct Lamp {
+			float position_range[4]{};
+			float color[4]{};
+			float direction[4]{};
+			float shadow[4]{};
+		};
+		struct Paint {
+			float rows[3][4]{};
+			float color[4]{};
+			float normal[4]{};
+			float tint[4]{};
+			float surface[4]{};
+		};
+		struct Globals {
+			float view_projection[16]{};
+			float inverse_view_projection[16]{};
+			float light[4]{};
+			float ambient[4]{};
+			float eye[4]{};
+			float forward[4]{};
+			float light_view_projection[CASCADES][16]{};
+			float splits[4]{};
+			float cascade_texels[4]{};
+			float shadow[4]{};
+			Tile cascade_tiles[CASCADES];
+			Tile lamp_tiles[LOCAL_TILES];
+			float lamp_views[LOCAL_TILES][16]{};
+			float fog[4]{};
+			float sky_zenith[4]{};
+			float sky_horizon[4]{};
+			float sky_ground[4]{};
+			std::uint32_t counts[4]{};
+			float probe_grid[4]{};
+			std::uint32_t probe_counts[4]{};
+			Lamp lamps[MAX_LAMPS];
+			Paint decals[MAX_DECALS];
+		};
+		static_assert(sizeof(Globals) == 7904);
+
+		struct Placement {
+			float model[16]{};
+			float tint[4]{};
+			float surface[4]{};
+			float normal_scale[4]{};
+			std::uint32_t skin[4]{};
+		};
+		static_assert(sizeof(Placement) == 128);
+
+		struct Finish {
+			float glow[4]{};
+			float turn[4]{};
+			float shift[4]{};
+			std::uint32_t flags[4]{};
+		};
+		static_assert(sizeof(Finish) == 64);
+
+		/// one mip chain waiting for its copy into device memory.
+		struct UploadedTexture {
+			VmaImage image;
+			detail::UniqueHandle<VkImageView> view;
+			VmaBuffer staging;
+			std::vector<VkBufferImageCopy> copies;
+			std::uint32_t revision = UINT32_MAX;
+			std::uint32_t levels = 1;
+			std::uint32_t layers = 1;
+			bool pending = false;
+		};
+
+		struct LevelRun {
+			std::uint32_t first = 0;
+			std::uint32_t count = 0;
+			float error = 0.0F;
+		};
+
+		struct GpuMesh {
+			VmaBuffer vertices;
+			VmaBuffer indices;
+			VmaBuffer paint;
+			std::uint32_t vertex_count = 0;
+			std::uint32_t index_count = 0;
+			std::uint32_t revision = UINT32_MAX;
+			std::vector<LevelRun> levels;
+			Vec3 bounds_center{0.0F};
+			Vec3 bounds_half{0.0F};
+		};
+
+		struct BoundTexture {
+			std::uint32_t slot = 0;
+			std::uint32_t revision = 0;
+			[[nodiscard]] bool operator==(const BoundTexture&) const = default;
+		};
+
+		struct GpuMaterial {
+			VkDescriptorSet set = VK_NULL_HANDLE;
+			VmaBuffer numbers;
+			std::uint32_t revision = UINT32_MAX;
+			std::array<BoundTexture, 5> pictures{};
+		};
+
+		struct Batch {
+			std::size_t mesh = 0;
+			std::size_t material = 0;
+			std::uint32_t first = 0;
+			std::uint32_t count = 0;
+			std::uint8_t level = 0;
+			Blend blend = Blend::Opaque;
+		};
+
+		struct Ordered {
+			std::uint8_t pass = 0;
+			std::int32_t depth = 0;
+			std::uint32_t mesh = 0;
+			std::uint8_t level = 0;
+			std::uint32_t material = 0;
+			std::uint32_t ambient = 0;
+			bool small = false;
+			std::size_t entity = 0;
+			Blend blend = Blend::Opaque;
+			std::uint32_t at = 0;
+		};
+
+		struct Placed {
+			Vec3 center{0.0F};
+			Vec3 edges[3]{Vec3(0.0F), Vec3(0.0F), Vec3(0.0F)};
+			float round = 0.0F;
+		};
+
+		struct Frustum {
+			Vec4 planes[6]{Vec4(0.0F), Vec4(0.0F), Vec4(0.0F), Vec4(0.0F), Vec4(0.0F), Vec4(0.0F)};
+		};
+
+		[[nodiscard]] std::array<float, 16> columns(const Mat4& matrix) {
+			std::array<float, 16> out{};
+			for (std::size_t column = 0; column < 4; ++column) {
+				for (std::size_t row = 0; row < 4; ++row) {
+					out[(column * 4) + row] = matrix[static_cast<int>(column)][static_cast<int>(row)];
+				}
+			}
+			return out;
+		}
+
+		[[nodiscard]] Vec4 row_of(const Mat4& matrix, std::size_t row) {
+			return {matrix[0][static_cast<int>(row)], matrix[1][static_cast<int>(row)],
+					matrix[2][static_cast<int>(row)], matrix[3][static_cast<int>(row)]};
+		}
+
+		[[nodiscard]] Vec4 inwards(Vec4 plane) {
+			const Vec3 normal(plane.x, plane.y, plane.z);
+			const float length = std::sqrt(core::detail::glam_dot(normal, normal));
+			if (std::isfinite(length) && length > FLT_MIN) {
+				return plane / length;
+			}
+			return {0.0F, 0.0F, 0.0F, 1.0F};
+		}
+
+		[[nodiscard]] Frustum frustum_of(const Mat4& matrix) {
+			const Vec4 x = row_of(matrix, 0);
+			const Vec4 y = row_of(matrix, 1);
+			const Vec4 z = row_of(matrix, 2);
+			const Vec4 w = row_of(matrix, 3);
+			Frustum out;
+			const std::array<Vec4, 6> planes{w + x, w - x, w + y, w - y, z, w - z};
+			for (std::size_t index = 0; index < planes.size(); ++index) {
+				out.planes[index] = inwards(planes[index]);
+			}
+			return out;
+		}
+
+		[[nodiscard]] bool behind(float distance, float reach) {
+			const float margin = CULL_SLACK * (1.0F + std::abs(distance) + reach);
+			return distance < -(reach + margin);
+		}
+
+		[[nodiscard]] bool frustum_holds(const Frustum& frustum, const Placed& placed) {
+			return std::ranges::all_of(frustum.planes, [&placed](const Vec4& plane) {
+				const Vec3 normal(plane.x, plane.y, plane.z);
+				const float distance = core::detail::glam_dot(normal, placed.center) + plane.w;
+				if (distance >= 0.0F) {
+					return true;
+				}
+				if (behind(distance, placed.round)) {
+					return false;
+				}
+				const float reach = (std::abs(core::detail::glam_dot(normal, placed.edges[0])) +
+									 std::abs(core::detail::glam_dot(normal, placed.edges[1]))) +
+									std::abs(core::detail::glam_dot(normal, placed.edges[2]));
+				return !behind(distance, reach);
+			});
+		}
+
+		[[nodiscard]] Placed placed_of(const GpuMesh& mesh, const Mat4& matrix) {
+			Placed out;
+			out.center = core::detail::glam_mat4_transform_point3(matrix, mesh.bounds_center);
+			out.edges[0] = Vec3(matrix[0]) * mesh.bounds_half.x;
+			out.edges[1] = Vec3(matrix[1]) * mesh.bounds_half.y;
+			out.edges[2] = Vec3(matrix[2]) * mesh.bounds_half.z;
+			const float lengths = (core::detail::glam_length(out.edges[0]) + core::detail::glam_length(out.edges[1])) +
+								  core::detail::glam_length(out.edges[2]);
+			out.round = lengths * std::fma(4.0F, FLT_EPSILON, 1.0F);
+			return out;
+		}
+
+		[[nodiscard]] Vec3 normal_scale(const Vec3& scale) {
+			const Vec3 squared = scale * scale;
+			Vec3 out(1.0F);
+			const Vec3 reciprocal(1.0F / squared.x, 1.0F / squared.y, 1.0F / squared.z);
+			if (std::abs(squared.x) > FLT_MIN) {
+				out.x = reciprocal.x;
+			}
+			if (std::abs(squared.y) > FLT_MIN) {
+				out.y = reciprocal.y;
+			}
+			if (std::abs(squared.z) > FLT_MIN) {
+				out.z = reciprocal.z;
+			}
+			return out;
+		}
+
+		[[nodiscard]] VkFormat texel_format(Texel texel) {
+			switch (texel) {
+			case Texel::Rgba8Srgb:
+				return VK_FORMAT_R8G8B8A8_SRGB;
+			case Texel::Rgba8Unorm:
+				return VK_FORMAT_R8G8B8A8_UNORM;
+			case Texel::Rgba16Float:
+				return VK_FORMAT_R16G16B16A16_SFLOAT;
+			}
+			return VK_FORMAT_R8G8B8A8_UNORM;
+		}
+
+		[[nodiscard]] Result<VmaBuffer> data_buffer(VmaAllocator allocator, const void* data, std::size_t size,
+													VkBufferUsageFlags usage, const char* action) {
+			const std::size_t held_size = std::max<std::size_t>(size, 4);
+			return vma_detail::buffer(allocator, size == 0 ? nullptr : data, held_size,
+									  usage | static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+									  action);
+		}
+
+		/// one device texture plus the staging copy that fills it.
+		[[nodiscard]] Result<UploadedTexture>
+		uploaded_image(Gpu const& gpu, std::uint32_t width, std::uint32_t height, VkFormat format, std::uint32_t levels,
+					   std::uint32_t layers, VkImageViewType view_type,
+					   const std::vector<std::vector<std::uint8_t>>& mip_data,
+					   const std::vector<std::pair<std::uint32_t, std::uint32_t>>& sizes, std::uint32_t texel_bytes,
+					   const char* action) {
+			UploadedTexture out;
+			out.levels = levels;
+			out.layers = layers;
+			auto image = vma_detail::image(gpu.allocator(), width, height, format,
+										   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
+											   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT),
+										   action, levels, layers);
+			if (!image) {
+				return std::unexpected(image.error());
+			}
+			out.image = std::move(*image);
+			auto view = vma_detail::view(gpu.device(), out.image.get(), format, VK_IMAGE_ASPECT_COLOR_BIT, view_type,
+										 levels, layers);
+			if (!view) {
+				return std::unexpected(view.error());
+			}
+			out.view = std::move(*view);
+
+			std::vector<std::uint8_t> packed;
+			std::vector<VkBufferImageCopy> copies;
+			for (std::uint32_t level = 0; level < levels; ++level) {
+				const std::vector<std::uint8_t>* bytes = level < mip_data.size() ? &mip_data[level] : nullptr;
+				if (bytes == nullptr || bytes->empty()) {
+					continue;
+				}
+				const auto [level_width, level_height] = level < sizes.size() ? sizes[level] : sizes.front();
+				VkBufferImageCopy copy{};
+				copy.bufferOffset = packed.size();
+				copy.imageSubresource = {
+					.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+					.mipLevel = level,
+					.baseArrayLayer = 0,
+					.layerCount = layers,
+				};
+				copy.imageExtent = {.width = level_width, .height = level_height, .depth = 1};
+				static_cast<void>(texel_bytes);
+				copies.push_back(copy);
+				packed.insert(packed.end(), bytes->begin(), bytes->end());
+			}
+			if (!copies.empty()) {
+				auto staging =
+					vma_detail::buffer(gpu.allocator(), packed.data(), packed.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+									   "creating a texture staging buffer");
+				if (!staging) {
+					return std::unexpected(staging.error());
+				}
+				out.staging = std::move(*staging);
+				out.copies = std::move(copies);
+				out.pending = true;
+			}
+			// NOLINTNEXTLINE(clang-analyzer-core.StackAddressEscape)
+			return out;
+		}
+
+		[[nodiscard]] Result<UploadedTexture> uploaded_flat(const Gpu& gpu, const TextureData& data,
+															const char* action) {
+			const std::uint32_t levels = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(data.levels.size()));
+			std::vector<std::pair<std::uint32_t, std::uint32_t>> sizes;
+			sizes.reserve(levels);
+			for (std::uint32_t level = 0; level < levels; ++level) {
+				sizes.push_back(data.level_size(level));
+			}
+			return uploaded_image(gpu, std::max(1U, data.width), std::max(1U, data.height), texel_format(data.texel),
+								  levels, 1, VK_IMAGE_VIEW_TYPE_2D, data.levels, sizes,
+								  static_cast<std::uint32_t>(core::abi::texel_bytes(data.texel)), action);
+		}
+
+		/// one flat two-dimensional stand-in texture from contiguous bytes.
+		[[nodiscard]] Result<UploadedTexture> stand_in(const Gpu& gpu, std::uint32_t width, std::uint32_t height,
+													   VkFormat format, const std::vector<std::uint8_t>& bytes,
+													   const char* action, std::uint32_t layers = 1,
+													   VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D) {
+			const std::vector<std::vector<std::uint8_t>> mips{bytes};
+			const std::vector<std::pair<std::uint32_t, std::uint32_t>> sizes{{width, height}};
+			return uploaded_image(
+				gpu, width, height, format, 1, layers, view_type, mips, sizes,
+				static_cast<std::uint32_t>(bytes.size() / (static_cast<std::size_t>(width) * height * layers)), action);
+		}
+
+		[[nodiscard]] Result<detail::UniqueHandle<VkSampler>> make_sampler(VkDevice device, VkSamplerAddressMode mode,
+																		   bool anisotropic, bool compare) {
+			VkSamplerCreateInfo info{};
+			info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+			info.magFilter = VK_FILTER_LINEAR;
+			info.minFilter = VK_FILTER_LINEAR;
+			info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+			info.addressModeU = mode;
+			info.addressModeV = mode;
+			info.addressModeW = mode;
+			info.anisotropyEnable = anisotropic ? VK_TRUE : VK_FALSE;
+			info.maxAnisotropy = anisotropic ? 16.0F : 1.0F;
+			info.compareEnable = compare ? VK_TRUE : VK_FALSE;
+			info.compareOp = compare ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_NEVER;
+			info.maxLod = VK_LOD_CLAMP_NONE;
+			VkSampler held = VK_NULL_HANDLE;
+			if (const VkResult result = vkCreateSampler(device, &info, nullptr, &held); result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("creating a scene sampler", result));
+			}
+			return vkutil::device_handle<VkSampler, vkDestroySampler>(device, held);
+		}
+
+		/// the two static mesh pipelines of this slice.
+		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>> mesh_pipeline(VkDevice device, VkPipelineLayout layout,
+																			 VkShaderModule shader,
+																			 const char* fragment, VkFormat format,
+																			 VkFormat depth_format) {
+			const std::array bindings{
+				VkVertexInputBindingDescription{.binding = 0, .stride = 48, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX},
+				VkVertexInputBindingDescription{
+					.binding = 1,
+					.stride = 128,
+					.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE,
+				},
+				VkVertexInputBindingDescription{.binding = 2, .stride = 16, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX},
+			};
+			const std::array attributes{
+				VkVertexInputAttributeDescription{
+					.location = 0,
+					.binding = 0,
+					.format = VK_FORMAT_R32G32B32_SFLOAT,
+					.offset = 0,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 1,
+					.binding = 0,
+					.format = VK_FORMAT_R32G32B32_SFLOAT,
+					.offset = 12,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 2,
+					.binding = 0,
+					.format = VK_FORMAT_R32G32_SFLOAT,
+					.offset = 24,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 3,
+					.binding = 0,
+					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+					.offset = 32,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 4,
+					.binding = 1,
+					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+					.offset = 0,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 5,
+					.binding = 1,
+					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+					.offset = 16,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 6,
+					.binding = 1,
+					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+					.offset = 32,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 7,
+					.binding = 1,
+					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+					.offset = 48,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 8,
+					.binding = 1,
+					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+					.offset = 64,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 9,
+					.binding = 1,
+					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+					.offset = 80,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 10,
+					.binding = 1,
+					.format = VK_FORMAT_R32G32B32A32_SFLOAT,
+					.offset = 96,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 11,
+					.binding = 1,
+					.format = VK_FORMAT_R32G32B32A32_UINT,
+					.offset = 112,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 14,
+					.binding = 2,
+					.format = VK_FORMAT_R16G16B16A16_UNORM,
+					.offset = 0,
+				},
+				VkVertexInputAttributeDescription{
+					.location = 15,
+					.binding = 2,
+					.format = VK_FORMAT_R32G32_SFLOAT,
+					.offset = 8,
+				},
+			};
+			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
+			std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+			stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+			stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+			stages[0].module = shader;
+			stages[0].pName = "vertex_main";
+			stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+			stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+			stages[1].module = shader;
+			stages[1].pName = fragment;
+			VkPipelineVertexInputStateCreateInfo vertex_input{};
+			vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+			vertex_input.vertexBindingDescriptionCount = static_cast<std::uint32_t>(bindings.size());
+			vertex_input.pVertexBindingDescriptions = bindings.data();
+			vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size());
+			vertex_input.pVertexAttributeDescriptions = attributes.data();
+			VkPipelineInputAssemblyStateCreateInfo assembly{};
+			assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+			assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+			VkPipelineViewportStateCreateInfo viewport{};
+			viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+			viewport.viewportCount = 1;
+			viewport.scissorCount = 1;
+			VkPipelineRasterizationStateCreateInfo raster{};
+			raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+			raster.polygonMode = VK_POLYGON_MODE_FILL;
+			raster.cullMode = VK_CULL_MODE_BACK_BIT;
+			raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+			raster.lineWidth = 1.0F;
+			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
+			VkPipelineMultisampleStateCreateInfo multisample{};
+			multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+			multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+			VkPipelineDepthStencilStateCreateInfo depth{};
+			depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+			depth.depthTestEnable = VK_TRUE;
+			depth.depthWriteEnable = VK_TRUE;
+			depth.depthCompareOp = VK_COMPARE_OP_LESS;
+			VkPipelineColorBlendAttachmentState color{};
+			color.colorWriteMask = static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_R_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_G_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_B_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_A_BIT);
+			VkPipelineColorBlendStateCreateInfo blending{};
+			blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+			blending.attachmentCount = 1;
+			blending.pAttachments = &color;
+			const std::array dynamic{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+			VkPipelineDynamicStateCreateInfo dynamic_state{};
+			dynamic_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+			dynamic_state.dynamicStateCount = static_cast<std::uint32_t>(dynamic.size());
+			dynamic_state.pDynamicStates = dynamic.data();
+			VkPipelineRenderingCreateInfo rendering{};
+			rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+			rendering.colorAttachmentCount = 1;
+			rendering.pColorAttachmentFormats = &format;
+			rendering.depthAttachmentFormat = depth_format;
+			VkGraphicsPipelineCreateInfo info{};
+			info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+			info.pNext = &rendering;
+			info.stageCount = 2;
+			info.pStages = stages.data();
+			info.pVertexInputState = &vertex_input;
+			info.pInputAssemblyState = &assembly;
+			info.pViewportState = &viewport;
+			info.pRasterizationState = &raster;
+			info.pMultisampleState = &multisample;
+			info.pDepthStencilState = &depth;
+			info.pColorBlendState = &blending;
+			info.pDynamicState = &dynamic_state;
+			info.layout = layout;
+			VkPipeline held = VK_NULL_HANDLE;
+			if (const VkResult result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &held);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("creating a scene pipeline", result));
+			}
+			return vkutil::device_handle<VkPipeline, vkDestroyPipeline>(device, held);
+		}
+	} // namespace
+
+	struct SceneRenderer::Impl {
+		Gpu* gpu = nullptr;
+		std::uint32_t width = 0;
+		std::uint32_t height = 0;
+		VkCommandPool command_pool = VK_NULL_HANDLE;
+		VkCommandBuffer command = VK_NULL_HANDLE;
+		VmaImage depth;
+		detail::UniqueHandle<VkImageView> depth_view;
+		bool depth_started = false;
+		bool shadow_started = false;
+		VmaBuffer globals_buffer;
+		VmaBuffer plain_buffer;
+		std::size_t plain_vertices = 0;
+		VmaBuffer places_buffer;
+		VmaBuffer joints_buffer;
+		UploadedTexture decal_colors;
+		UploadedTexture decal_numbers;
+		UploadedTexture environment;
+		UploadedTexture split;
+		UploadedTexture occlusion;
+		UploadedTexture reflections;
+		UploadedTexture lightmap;
+		UploadedTexture probes;
+		VmaImage shadow_map;
+		detail::UniqueHandle<VkImageView> shadow_view;
+		detail::UniqueHandle<VkSampler> samplers[2];
+		detail::UniqueHandle<VkSampler> decal_sampler;
+		detail::UniqueHandle<VkSampler> environment_sampler;
+		detail::UniqueHandle<VkSampler> split_sampler;
+		detail::UniqueHandle<VkSampler> lightmap_sampler;
+		detail::UniqueHandle<VkSampler> shadow_sampler;
+		detail::UniqueHandle<VkDescriptorSetLayout> frame_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> material_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> shadow_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> joints_layout;
+		detail::UniqueHandle<VkPipelineLayout> pipeline_layout;
+		detail::UniqueHandle<VkShaderModule> shader;
+		detail::UniqueHandle<VkPipeline> opaque_pipeline;
+		detail::UniqueHandle<VkPipeline> masked_pipeline;
+		detail::UniqueHandle<VkDescriptorPool> descriptor_pool;
+		VkDescriptorSet frame_set = VK_NULL_HANDLE;
+		VkDescriptorSet shadow_set = VK_NULL_HANDLE;
+		VkDescriptorSet joints_set = VK_NULL_HANDLE;
+		std::vector<GpuMesh> meshes;
+		std::vector<UploadedTexture> textures;
+		std::vector<GpuMaterial> materials;
+
+		Impl() = default;
+		Impl(const Impl&) = delete;
+		Impl(Impl&&) = delete;
+		Impl& operator=(const Impl&) = delete;
+		Impl& operator=(Impl&&) = delete;
+
+		~Impl() {
+			if (gpu != nullptr && command_pool != VK_NULL_HANDLE) {
+				vkDestroyCommandPool(gpu->device(), command_pool, nullptr);
+			}
+		}
+	};
+
+	core::Result<std::unique_ptr<SceneRenderer>> SceneRenderer::create(Gpu& gpu,
+																	   const std::filesystem::path& shader_path,
+																	   std::uint32_t width, std::uint32_t height) {
+		auto impl = std::make_unique<Impl>();
+		impl->gpu = &gpu;
+		impl->width = width;
+		impl->height = height;
+		VkDevice device = gpu.device();
+		VmaAllocator allocator = gpu.allocator();
+
+		VkCommandPoolCreateInfo pool{};
+		pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+		pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+		pool.queueFamilyIndex = gpu.graphics_family();
+		if (const VkResult result = vkCreateCommandPool(device, &pool, nullptr, &impl->command_pool);
+			result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("creating the scene command pool", result));
+		}
+		VkCommandBufferAllocateInfo allocate{};
+		allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		allocate.commandPool = impl->command_pool;
+		allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		allocate.commandBufferCount = 1;
+		if (const VkResult result = vkAllocateCommandBuffers(device, &allocate, &impl->command); result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("allocating the scene command buffer", result));
+		}
+
+		COLBY_SCENE_TAKE(impl->depth,
+						 vma_detail::image(allocator, width, height, VK_FORMAT_D32_SFLOAT,
+										   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, "creating the scene depth"));
+		COLBY_SCENE_TAKE(impl->depth_view,
+						 vma_detail::view(device, impl->depth.get(), VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT));
+		const std::array<std::uint8_t, 7904> empty_globals{};
+		COLBY_SCENE_TAKE(impl->globals_buffer,
+						 vma_detail::buffer(allocator, empty_globals.data(), empty_globals.size(),
+											VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "creating the scene globals"));
+		const std::array<std::uint8_t, 16> zero_place{};
+		COLBY_SCENE_TAKE(impl->places_buffer, vma_detail::buffer(allocator, zero_place.data(), zero_place.size(),
+																 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+																 "creating the lightmap places stand-in"));
+		const std::array<std::uint8_t, 64> zero_joint{};
+		COLBY_SCENE_TAKE(impl->joints_buffer,
+						 vma_detail::buffer(allocator, zero_joint.data(), zero_joint.size(),
+											VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "creating the joints stand-in"));
+
+		const std::vector<std::uint8_t> zeros8(8, 0);
+		const std::vector<std::uint8_t> zeros4(4, 0);
+		const std::vector<std::uint8_t> occlusion_bytes{0x00, 0x3C, 0x00, 0x00};
+		COLBY_SCENE_TAKE(impl->decal_colors,
+						 stand_in(gpu, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, zeros4, "creating the decal color stand-in"));
+		COLBY_SCENE_TAKE(impl->decal_numbers,
+						 stand_in(gpu, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, zeros4, "creating the decal normal stand-in"));
+		COLBY_SCENE_TAKE(impl->environment,
+						 stand_in(gpu, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, std::vector<std::uint8_t>(48, 0),
+								  "creating the environment stand-in", 6, VK_IMAGE_VIEW_TYPE_CUBE));
+		COLBY_SCENE_TAKE(impl->split, stand_in(gpu, BRDF_SIDE, BRDF_SIDE, VK_FORMAT_R16G16_SFLOAT, brdf_table(),
+											   "creating the split-sum table"));
+		COLBY_SCENE_TAKE(impl->occlusion, stand_in(gpu, 1, 1, VK_FORMAT_R16G16_SFLOAT, occlusion_bytes,
+												   "creating the occlusion stand-in"));
+		COLBY_SCENE_TAKE(impl->reflections, stand_in(gpu, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, zeros8,
+													 "creating the reflections stand-in"));
+		COLBY_SCENE_TAKE(impl->lightmap,
+						 stand_in(gpu, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, zeros8, "creating the lightmap stand-in"));
+		COLBY_SCENE_TAKE(impl->probes,
+						 stand_in(gpu, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, zeros8, "creating the probes stand-in"));
+		COLBY_SCENE_TAKE(impl->shadow_map,
+						 vma_detail::image(allocator, 1, 1, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT,
+										   "creating the shadow-map stand-in", 1, 1));
+		COLBY_SCENE_TAKE(impl->shadow_view, vma_detail::view(device, impl->shadow_map.get(), VK_FORMAT_D32_SFLOAT,
+															 VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY));
+
+		COLBY_SCENE_TAKE(impl->samplers[0], make_sampler(device, VK_SAMPLER_ADDRESS_MODE_REPEAT, true, false));
+		COLBY_SCENE_TAKE(impl->samplers[1], make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, true, false));
+		COLBY_SCENE_TAKE(impl->decal_sampler,
+						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, false));
+		COLBY_SCENE_TAKE(impl->environment_sampler,
+						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, false));
+		COLBY_SCENE_TAKE(impl->split_sampler,
+						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, false));
+		COLBY_SCENE_TAKE(impl->lightmap_sampler,
+						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, false));
+		COLBY_SCENE_TAKE(impl->shadow_sampler,
+						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, true));
+
+		const VkShaderStageFlags fragment = VK_SHADER_STAGE_FRAGMENT_BIT;
+		const VkShaderStageFlags both = static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_VERTEX_BIT) |
+										static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_FRAGMENT_BIT);
+		COLBY_SCENE_TAKE(impl->frame_layout,
+						 vkutil::descriptor_layout(
+							 device,
+							 {vkutil::binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, both),
+							  vkutil::binding(1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+							  vkutil::binding(2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+							  vkutil::binding(3, VK_DESCRIPTOR_TYPE_SAMPLER, fragment),
+							  vkutil::binding(4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+							  vkutil::binding(5, VK_DESCRIPTOR_TYPE_SAMPLER, fragment),
+							  vkutil::binding(6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+							  vkutil::binding(7, VK_DESCRIPTOR_TYPE_SAMPLER, fragment),
+							  vkutil::binding(8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+							  vkutil::binding(9, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+							  vkutil::binding(10, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+							  vkutil::binding(11, VK_DESCRIPTOR_TYPE_SAMPLER, fragment),
+							  vkutil::binding(12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_VERTEX_BIT),
+							  vkutil::binding(13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment)},
+							 "creating the frame descriptor layout"));
+		COLBY_SCENE_TAKE(impl->material_layout,
+						 vkutil::descriptor_layout(device,
+												   {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+													vkutil::binding(1, VK_DESCRIPTOR_TYPE_SAMPLER, fragment),
+													vkutil::binding(2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+													vkutil::binding(10, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, both),
+													vkutil::binding(11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+													vkutil::binding(12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+													vkutil::binding(13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment)},
+												   "creating the material descriptor layout"));
+		COLBY_SCENE_TAKE(impl->shadow_layout,
+						 vkutil::descriptor_layout(device,
+												   {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+													vkutil::binding(1, VK_DESCRIPTOR_TYPE_SAMPLER, fragment)},
+												   "creating the shadow descriptor layout"));
+		COLBY_SCENE_TAKE(impl->joints_layout,
+						 vkutil::descriptor_layout(
+							 device,
+							 {vkutil::binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_VERTEX_BIT)},
+							 "creating the joints descriptor layout"));
+		const std::array layouts{
+			impl->frame_layout.get(),
+			impl->material_layout.get(),
+			impl->shadow_layout.get(),
+			impl->joints_layout.get(),
+		};
+		VkPipelineLayoutCreateInfo pipeline_layout{};
+		pipeline_layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+		pipeline_layout.setLayoutCount = static_cast<std::uint32_t>(layouts.size());
+		pipeline_layout.pSetLayouts = layouts.data();
+		VkPipelineLayout held_layout = VK_NULL_HANDLE;
+		if (const VkResult result = vkCreatePipelineLayout(device, &pipeline_layout, nullptr, &held_layout);
+			result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("creating the scene pipeline layout", result));
+		}
+		impl->pipeline_layout = vkutil::device_handle<VkPipelineLayout, vkDestroyPipelineLayout>(device, held_layout);
+		auto loaded = shader::create_shader_module(device, shader_path);
+		if (!loaded) {
+			return std::unexpected(loaded.error());
+		}
+		impl->shader = vkutil::device_handle<VkShaderModule, vkDestroyShaderModule>(device, *loaded);
+		COLBY_SCENE_TAKE(impl->opaque_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_main",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT));
+		COLBY_SCENE_TAKE(impl->masked_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_masked",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT));
+
+		const std::array pool_sizes{
+			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 128},
+			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 8},
+			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 512},
+			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 256},
+		};
+		VkDescriptorPoolCreateInfo pool_info{};
+		pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+		pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+		pool_info.maxSets = 128;
+		pool_info.poolSizeCount = static_cast<std::uint32_t>(pool_sizes.size());
+		pool_info.pPoolSizes = pool_sizes.data();
+		VkDescriptorPool held_pool = VK_NULL_HANDLE;
+		if (const VkResult result = vkCreateDescriptorPool(device, &pool_info, nullptr, &held_pool);
+			result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("creating the scene descriptor pool", result));
+		}
+		impl->descriptor_pool = vkutil::device_handle<VkDescriptorPool, vkDestroyDescriptorPool>(device, held_pool);
+		const std::vector<VkDescriptorSetLayout> set_layouts{
+			impl->frame_layout.get(),
+			impl->shadow_layout.get(),
+			impl->joints_layout.get(),
+		};
+		auto sets = vkutil::descriptor_sets(device, impl->descriptor_pool.get(), set_layouts,
+											"allocating the scene frame sets");
+		if (!sets) {
+			return std::unexpected(sets.error());
+		}
+		impl->frame_set = (*sets)[0];
+		impl->shadow_set = (*sets)[1];
+		impl->joints_set = (*sets)[2];
+		vkutil::write_buffer_descriptor(device, impl->frame_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+										impl->globals_buffer.get(), sizeof(Globals));
+		vkutil::write_image_descriptor(device, impl->frame_set, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->decal_colors.view.get(), VK_NULL_HANDLE);
+		vkutil::write_image_descriptor(device, impl->frame_set, 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->decal_numbers.view.get(), VK_NULL_HANDLE);
+		vkutil::write_image_descriptor(device, impl->frame_set, 3, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
+									   impl->decal_sampler.get());
+		vkutil::write_image_descriptor(device, impl->frame_set, 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->environment.view.get(), VK_NULL_HANDLE);
+		vkutil::write_image_descriptor(device, impl->frame_set, 5, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
+									   impl->environment_sampler.get());
+		vkutil::write_image_descriptor(device, impl->frame_set, 6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->split.view.get(), VK_NULL_HANDLE);
+		vkutil::write_image_descriptor(device, impl->frame_set, 7, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
+									   impl->split_sampler.get());
+		vkutil::write_image_descriptor(device, impl->frame_set, 8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->occlusion.view.get(), VK_NULL_HANDLE);
+		vkutil::write_image_descriptor(device, impl->frame_set, 9, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->reflections.view.get(), VK_NULL_HANDLE);
+		vkutil::write_image_descriptor(device, impl->frame_set, 10, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->lightmap.view.get(), VK_NULL_HANDLE);
+		vkutil::write_image_descriptor(device, impl->frame_set, 11, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
+									   impl->lightmap_sampler.get());
+		vkutil::write_buffer_descriptor(device, impl->frame_set, 12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+										impl->places_buffer.get(), 16);
+		vkutil::write_image_descriptor(device, impl->frame_set, 13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->probes.view.get(), VK_NULL_HANDLE);
+		vkutil::write_image_descriptor(device, impl->shadow_set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->shadow_view.get(), VK_NULL_HANDLE);
+		vkutil::write_image_descriptor(device, impl->shadow_set, 1, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
+									   impl->shadow_sampler.get());
+		vkutil::write_buffer_descriptor(device, impl->joints_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+										impl->joints_buffer.get(), 64);
+		// NOLINTNEXTLINE(clang-analyzer-core.StackAddressEscape)
+		return std::unique_ptr<SceneRenderer>(new SceneRenderer(std::move(impl)));
+	}
+
+	SceneRenderer::SceneRenderer(std::unique_ptr<Impl> impl): impl_(std::move(impl)) { }
+	SceneRenderer::~SceneRenderer() = default;
+
+	core::Result<> SceneRenderer::render(const SceneDescription& scene, PostChain& post) {
+		Impl& impl = *impl_;
+		const Gpu& gpu = *impl.gpu;
+		VkDevice device = gpu.device();
+		VmaAllocator allocator = gpu.allocator();
+
+		// meshes: append or replace exactly when a registry revision moves.
+		if (impl.meshes.size() < scene.meshes.size()) {
+			impl.meshes.resize(scene.meshes.size());
+		}
+		for (std::size_t slot = 0; slot < scene.meshes.size(); ++slot) {
+			const auto* entry = scene.meshes.get(MeshId(static_cast<std::uint32_t>(slot)));
+			if (entry == nullptr || impl.meshes[slot].revision == entry->revision()) {
+				continue;
+			}
+			const MeshData& data = entry->value();
+			GpuMesh uploaded;
+			std::vector<std::uint32_t> indices = data.indices;
+			for (const core::abi::Level& level : data.levels) {
+				const auto first = static_cast<std::uint32_t>(std::min<std::size_t>(indices.size(), UINT32_MAX));
+				indices.insert(indices.end(), level.indices.begin(), level.indices.end());
+				const auto end = static_cast<std::uint32_t>(std::min<std::size_t>(indices.size(), UINT32_MAX));
+				uploaded.levels.push_back(LevelRun{.first = first, .count = end - first, .error = level.error});
+			}
+			COLBY_SCENE_TAKE(uploaded.vertices,
+							 data_buffer(allocator, data.vertices.data(),
+										 data.vertices.size() * sizeof(data.vertices[0]),
+										 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "creating a mesh vertex buffer"));
+			COLBY_SCENE_TAKE(uploaded.indices,
+							 data_buffer(allocator, indices.data(), indices.size() * sizeof(indices[0]),
+										 VK_BUFFER_USAGE_INDEX_BUFFER_BIT, "creating a mesh index buffer"));
+			if (!data.paint.empty()) {
+				COLBY_SCENE_TAKE(uploaded.paint,
+								 data_buffer(allocator, data.paint.data(), data.paint.size() * sizeof(data.paint[0]),
+											 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "creating a mesh paint buffer"));
+			} else if (data.vertices.size() > impl.plain_vertices) {
+				const std::vector<PaintVertex> plain(data.vertices.size(), PaintVertex::PLAIN);
+				COLBY_SCENE_TAKE(impl.plain_buffer,
+								 data_buffer(allocator, plain.data(), plain.size() * sizeof(plain[0]),
+											 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "creating the plain paint buffer"));
+				impl.plain_vertices = data.vertices.size();
+			}
+			uploaded.vertex_count = static_cast<std::uint32_t>(data.vertices.size());
+			uploaded.index_count = static_cast<std::uint32_t>(data.indices.size());
+			uploaded.revision = entry->revision();
+			const auto [low, high] = data.bounds();
+			uploaded.bounds_center = (low + high) * 0.5F;
+			uploaded.bounds_half = (high - low) * 0.5F;
+			impl.meshes[slot] = std::move(uploaded);
+		}
+
+		// pictures: flat entries upload level by level; cube entries sample as white,
+		// exactly as the rust scene does before the environment handles them.
+		if (impl.textures.size() < scene.textures.size()) {
+			impl.textures.resize(scene.textures.size());
+		}
+		for (std::size_t slot = 0; slot < scene.textures.size(); ++slot) {
+			const auto* entry = scene.textures.get(TextureId(static_cast<std::uint32_t>(slot)));
+			if (entry == nullptr || impl.textures[slot].revision == entry->revision()) {
+				continue;
+			}
+			const TextureData flat = entry->value().is_cube() ? TextureData::white() : entry->value();
+			auto uploaded = uploaded_flat(gpu, flat, "uploading a material texture");
+			if (!uploaded) {
+				return std::unexpected(uploaded.error());
+			}
+			uploaded->revision = entry->revision();
+			impl.textures[slot] = std::move(*uploaded);
+		}
+
+		// material bind groups: rebuilt when the material or any picture it names moves.
+		if (impl.materials.size() < scene.materials.size()) {
+			impl.materials.resize(scene.materials.size());
+		}
+		for (std::size_t slot = 0; slot < scene.materials.size(); ++slot) {
+			const auto* entry = scene.materials.entry(MaterialId(static_cast<std::uint32_t>(slot)));
+			if (entry == nullptr) {
+				continue;
+			}
+			const Material& material = entry->value();
+			const std::array texture_ids{
+				material.albedo, material.normal, material.finish, material.occlusion, material.glow,
+			};
+			std::array<BoundTexture, 5> pictures{};
+			for (std::size_t picture = 0; picture < pictures.size(); ++picture) {
+				pictures[picture].slot = texture_ids[picture].index();
+				if (const auto* texture = scene.textures.get(texture_ids[picture])) {
+					pictures[picture].revision = texture->revision();
+				}
+			}
+			if (impl.materials[slot].set != VK_NULL_HANDLE && impl.materials[slot].revision == entry->revision() &&
+				impl.materials[slot].pictures == pictures) {
+				continue;
+			}
+			auto sets = vkutil::descriptor_sets(device, impl.descriptor_pool.get(), {impl.material_layout.get()},
+												"allocating a material descriptor set");
+			if (!sets) {
+				return std::unexpected(sets.error());
+			}
+			GpuMaterial uploaded;
+			uploaded.set = (*sets)[0];
+			uploaded.revision = entry->revision();
+			uploaded.pictures = pictures;
+			const float sine = std::sin(material.uv_rotation);
+			const float cosine = std::cos(material.uv_rotation);
+			const Vec3 glow = material.emissive * material.emissive_strength;
+			std::uint32_t flags = 0;
+			flags |= material.unlit ? FINISH_UNLIT : 0;
+			flags |= material.occlusion_uv2 ? FINISH_OCCLUSION_UV2 : 0;
+			flags |= material.glow_uv2 ? FINISH_GLOW_UV2 : 0;
+			const Finish finish{
+				.glow = {glow.x, glow.y, glow.z, material.occlusion_strength},
+				.turn = {cosine, sine, -sine, cosine},
+				.shift = {material.uv_offset.x, material.uv_offset.y, 0.0F, 0.0F},
+				.flags = {flags, 0, 0, 0},
+			};
+			COLBY_SCENE_TAKE(uploaded.numbers,
+							 vma_detail::buffer(allocator, &finish, sizeof(finish), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+												"creating a material uniform"));
+			const auto view_of = [&](std::size_t picture, std::uint32_t fallback) -> VkImageView {
+				const std::uint32_t wanted = pictures[picture].slot;
+				if (wanted < impl.textures.size() && impl.textures[wanted].view) {
+					return impl.textures[wanted].view.get();
+				}
+				if (fallback < impl.textures.size() && impl.textures[fallback].view) {
+					return impl.textures[fallback].view.get();
+				}
+				return impl.textures[0].view.get();
+			};
+			const std::array fallbacks{0U, 2U, 0U, 0U, 0U};
+			vkutil::write_image_descriptor(device, uploaded.set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   view_of(0, fallbacks[0]), VK_NULL_HANDLE);
+			const std::size_t sampler_index =
+				std::min<std::size_t>(static_cast<std::size_t>(material.wrap == Wrap::Clamp), 1);
+			vkutil::write_image_descriptor(device, uploaded.set, 1, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
+										   impl.samplers[sampler_index].get());
+			vkutil::write_image_descriptor(device, uploaded.set, 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   view_of(1, fallbacks[1]), VK_NULL_HANDLE);
+			vkutil::write_buffer_descriptor(device, uploaded.set, 10, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+											uploaded.numbers.get(), sizeof(Finish));
+			vkutil::write_image_descriptor(device, uploaded.set, 11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   view_of(2, fallbacks[2]), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, uploaded.set, 12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   view_of(3, fallbacks[3]), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, uploaded.set, 13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   view_of(4, fallbacks[4]), VK_NULL_HANDLE);
+			if (impl.materials[slot].set != VK_NULL_HANDLE) {
+				vkFreeDescriptorSets(device, impl.descriptor_pool.get(), 1, &impl.materials[slot].set);
+			}
+			impl.materials[slot] = std::move(uploaded);
+		}
+
+		// the frame uniform, taken from the same camera the culling uses.
+		Globals globals;
+		const float aspect = static_cast<float>(impl.width) / static_cast<float>(impl.height);
+		const Mat4 projection = scene.camera.view_projection(aspect);
+		const auto view_projection = columns(projection);
+		const auto inverse_view_projection = columns(core::detail::glam_mat4_inverse(projection));
+		std::ranges::copy(view_projection, globals.view_projection);
+		std::ranges::copy(inverse_view_projection, globals.inverse_view_projection);
+		globals.light[0] = scene.light.x;
+		globals.light[1] = scene.light.y;
+		globals.light[2] = scene.light.z;
+		globals.ambient[0] = scene.ambient.x;
+		globals.ambient[1] = scene.ambient.y;
+		globals.ambient[2] = scene.ambient.z;
+		globals.eye[0] = scene.camera.position.x;
+		globals.eye[1] = scene.camera.position.y;
+		globals.eye[2] = scene.camera.position.z;
+		globals.eye[3] = 1.0F;
+		const Vec3 forward =
+			core::detail::glam_normalize_or(scene.camera.target - scene.camera.position, Vec3(0.0F, 0.0F, -1.0F));
+		globals.forward[0] = forward.x;
+		globals.forward[1] = forward.y;
+		globals.forward[2] = forward.z;
+		globals.shadow[0] = 1.0F / 2048.0F;
+		globals.fog[0] = 0.55F;
+		globals.fog[1] = 0.60F;
+		globals.fog[2] = 0.68F;
+		void* mapped = nullptr;
+		if (const VkResult result = vmaMapMemory(allocator, impl.globals_buffer.allocation(), &mapped);
+			result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("mapping the scene globals", result));
+		}
+		std::memcpy(mapped, &globals, sizeof(globals));
+		vmaUnmapMemory(allocator, impl.globals_buffer.allocation());
+
+		// cull, flatten and batch in the sorted-key order of the rust scene.
+		const Frustum view = frustum_of(projection);
+		std::vector<Placement> staged;
+		std::vector<Ordered> order;
+		for (std::size_t index = 0; index < scene.entities.size(); ++index) {
+			const SceneEntity& entity = scene.entities[index];
+			if (entity.hidden) {
+				continue;
+			}
+			const std::size_t mesh_slot = entity.renderable.mesh.slot();
+			if (mesh_slot == 0 || mesh_slot >= scene.meshes.size() || mesh_slot >= impl.meshes.size()) {
+				continue;
+			}
+			const GpuMesh& mesh = impl.meshes[mesh_slot];
+			if (mesh.index_count == 0) {
+				continue;
+			}
+			std::size_t material_slot = entity.renderable.material.slot();
+			if (scene.materials.size() != 0) {
+				material_slot = std::min(material_slot, scene.materials.size() - 1);
+			}
+			if (material_slot >= impl.materials.size() || impl.materials[material_slot].set == VK_NULL_HANDLE) {
+				continue;
+			}
+			const Mat4 model = entity.transform.matrix();
+			const Placed placed = placed_of(mesh, model);
+			if (!frustum_holds(view, placed)) {
+				continue;
+			}
+			const Material* material = scene.materials.get(entity.renderable.material);
+			const Material surface = material == nullptr ? Material::DEFAULT : *material;
+			const auto at = static_cast<std::uint32_t>(staged.size());
+			const Vec3 normal = normal_scale(entity.transform.scale);
+			const Vec3 tint = entity.renderable.color * surface.base_color;
+			Placement placement;
+			const auto model_columns = columns(model);
+			std::ranges::copy(model_columns, placement.model);
+			placement.tint[0] = tint.x;
+			placement.tint[1] = tint.y;
+			placement.tint[2] = tint.z;
+			placement.tint[3] = surface.opacity;
+			placement.surface[0] = surface.metallic;
+			placement.surface[1] = surface.roughness;
+			placement.surface[2] = surface.uv_scale.x;
+			placement.surface[3] = surface.uv_scale.y;
+			placement.normal_scale[0] = normal.x;
+			placement.normal_scale[1] = normal.y;
+			placement.normal_scale[2] = normal.z;
+			staged.push_back(placement);
+			order.push_back(Ordered{
+				.pass = static_cast<std::uint8_t>(surface.blend == Blend::Alpha ? 1U : 0U),
+				.depth = 0,
+				.mesh = static_cast<std::uint32_t>(mesh_slot),
+				.level = 0,
+				.material = static_cast<std::uint32_t>(material_slot),
+				.ambient = 0,
+				.small = false,
+				.entity = index,
+				.blend = surface.blend,
+				.at = at,
+			});
+		}
+		std::ranges::sort(order, [](const Ordered& one, const Ordered& two) {
+			return std::tuple(one.pass, one.depth, one.mesh, one.level, one.material, one.ambient, one.small,
+							  one.entity) < std::tuple(two.pass, two.depth, two.mesh, two.level, two.material,
+													   two.ambient, two.small, two.entity);
+		});
+		std::vector<Placement> placements;
+		std::vector<Batch> batches;
+		std::vector<Batch> blended;
+		for (const Ordered& entry : order) {
+			if (entry.at >= staged.size()) {
+				continue;
+			}
+			std::vector<Batch>& list = entry.blend == Blend::Alpha ? blended : batches;
+			const auto first = static_cast<std::uint32_t>(placements.size());
+			placements.push_back(staged[entry.at]);
+			if (!list.empty() && list.back().mesh == entry.mesh && list.back().material == entry.material &&
+				list.back().level == static_cast<std::uint8_t>(entry.level)) {
+				list.back().count += 1;
+			} else {
+				list.push_back(Batch{
+					.mesh = entry.mesh,
+					.material = entry.material,
+					.first = first,
+					.count = 1,
+					.level = static_cast<std::uint8_t>(entry.level),
+					.blend = entry.blend,
+				});
+			}
+		}
+
+		VmaBuffer instances;
+		if (!placements.empty()) {
+			auto created = vma_detail::buffer(allocator, placements.data(), placements.size() * sizeof(Placement),
+											  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "creating the placement buffer");
+			if (!created) {
+				return std::unexpected(created.error());
+			}
+			instances = std::move(*created);
+		}
+
+		if (const VkResult result = vkResetCommandBuffer(impl.command, 0); result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("resetting the scene command buffer", result));
+		}
+		VkCommandBufferBeginInfo begin{};
+		begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		if (const VkResult result = vkBeginCommandBuffer(impl.command, &begin); result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("beginning the scene pass", result));
+		}
+
+		// copies for the stand-ins and every newly uploaded picture, before the pass samples them.
+		const std::array<UploadedTexture*, 8> standins{
+			&impl.decal_colors, &impl.decal_numbers, &impl.environment, &impl.split,
+			&impl.occlusion,	&impl.reflections,	 &impl.lightmap,	&impl.probes,
+		};
+		std::vector<UploadedTexture*> pending(standins.begin(), standins.end());
+		for (UploadedTexture& texture : impl.textures) {
+			pending.push_back(&texture);
+		}
+		for (UploadedTexture* texture : pending) {
+			if (!texture->pending) {
+				continue;
+			}
+			vkutil::image_barrier(impl.command, texture->image.get(), VK_IMAGE_ASPECT_COLOR_BIT,
+								  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+								  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
+								  VK_ACCESS_2_TRANSFER_WRITE_BIT, texture->levels, texture->layers);
+			vkCmdCopyBufferToImage(impl.command, texture->staging.get(), texture->image.get(),
+								   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+								   static_cast<std::uint32_t>(texture->copies.size()), texture->copies.data());
+			vkutil::image_barrier(impl.command, texture->image.get(), VK_IMAGE_ASPECT_COLOR_BIT,
+								  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+								  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+								  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+								  texture->levels, texture->layers);
+			texture->pending = false;
+		}
+		if (!impl.shadow_started) {
+			vkutil::image_barrier(impl.command, impl.shadow_map.get(), VK_IMAGE_ASPECT_DEPTH_BIT,
+								  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+								  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+								  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			impl.shadow_started = true;
+		}
+		post.prepare_target(impl.command);
+		if (!impl.depth_started) {
+			vkutil::image_barrier(impl.command, impl.depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+								  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+								  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+								  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+			impl.depth_started = true;
+		}
+
+		VkRenderingAttachmentInfo color{};
+		color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+		color.imageView = post.target_view();
+		color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		color.clearValue.color.float32[0] = std::clamp(scene.clear.x, 0.0F, 1.0F);
+		color.clearValue.color.float32[1] = std::clamp(scene.clear.y, 0.0F, 1.0F);
+		color.clearValue.color.float32[2] = std::clamp(scene.clear.z, 0.0F, 1.0F);
+		color.clearValue.color.float32[3] = 1.0F;
+		VkRenderingAttachmentInfo depth{};
+		depth.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+		depth.imageView = impl.depth_view.get();
+		depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+		depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		depth.clearValue.depthStencil.depth = 1.0F;
+		VkRenderingInfo rendering{};
+		rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+		rendering.renderArea = {.offset = {.x = 0, .y = 0}, .extent = {.width = impl.width, .height = impl.height}};
+		rendering.layerCount = 1;
+		rendering.colorAttachmentCount = 1;
+		rendering.pColorAttachments = &color;
+		rendering.pDepthAttachment = &depth;
+		vkCmdBeginRendering(impl.command, &rendering);
+		vkutil::full_viewport(impl.command, impl.width, impl.height);
+		vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 0, 1,
+								&impl.frame_set, 0, nullptr);
+		vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 2, 1,
+								&impl.shadow_set, 0, nullptr);
+		vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 3, 1,
+								&impl.joints_set, 0, nullptr);
+		if (instances.get() != VK_NULL_HANDLE) {
+			const VkDeviceSize zero = 0;
+			VkBuffer instance_buffer = instances.get();
+			vkCmdBindVertexBuffers(impl.command, 1, 1, &instance_buffer, &zero);
+		}
+		VkPipeline bound = VK_NULL_HANDLE;
+		for (const Batch& batch : batches) {
+			if (batch.mesh >= impl.meshes.size() || batch.material >= impl.materials.size()) {
+				continue;
+			}
+			const GpuMesh& mesh = impl.meshes[batch.mesh];
+			const GpuMaterial& material = impl.materials[batch.material];
+			VkPipeline pipeline = batch.blend == Blend::Mask ? impl.masked_pipeline.get() : impl.opaque_pipeline.get();
+			if (pipeline != bound) {
+				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+				bound = pipeline;
+			}
+			vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 1, 1,
+									&material.set, 0, nullptr);
+			const std::array vertex_buffers{
+				mesh.vertices.get(),
+				instances.get(),
+				mesh.paint.get() != VK_NULL_HANDLE ? mesh.paint.get() : impl.plain_buffer.get(),
+			};
+			const std::array<VkDeviceSize, 3> offsets{0, 0, 0};
+			vkCmdBindVertexBuffers(impl.command, 0, 1, vertex_buffers.data(), offsets.data());
+			vkCmdBindVertexBuffers(impl.command, 2, 1, &vertex_buffers[2], &offsets[2]);
+			vkCmdBindIndexBuffer(impl.command, mesh.indices.get(), 0, VK_INDEX_TYPE_UINT32);
+			std::uint32_t first_index = 0;
+			std::uint32_t index_count = mesh.index_count;
+			if (batch.level > 0 && static_cast<std::size_t>(batch.level - 1) < mesh.levels.size()) {
+				const LevelRun& run = mesh.levels[batch.level - 1];
+				first_index = run.first;
+				index_count = run.count;
+			}
+			vkCmdDrawIndexed(impl.command, index_count, batch.count, first_index, 0, batch.first);
+		}
+		vkCmdEndRendering(impl.command);
+		if (const VkResult result = vkEndCommandBuffer(impl.command); result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("ending the scene pass", result));
+		}
+		if (auto submitted = vkutil::submit_and_wait(gpu.graphics_queue(), impl.command, "submitting the scene pass");
+			!submitted) {
+			return std::unexpected(submitted.error());
+		}
+		return {};
+	}
+
+	// NOLINTEND(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays,cppcoreguidelines-pro-bounds-array-to-pointer-decay)
+
+#undef COLBY_SCENE_TAKE
+
+} // namespace colby::engine

@@ -1,0 +1,181 @@
+#pragma once
+
+// small vulkan recording helpers shared by the offline scene and post-chain
+// renderers. everything here is setup-or-capture scale, not a frame-hot api.
+
+#include "core/error.hpp"
+#include "engine/vulkan_error.hpp"
+#include "engine/vulkan_handle.hpp"
+
+#include <vulkan/vulkan.h>
+
+#include <cstdint>
+#include <vector>
+
+namespace colby::engine::vkutil {
+
+	/// destroys one device handle type with its matching vulkan call.
+	template <class T, void (*Destroy)(VkDevice, T, const VkAllocationCallbacks*)>
+	[[nodiscard]] detail::UniqueHandle<T> device_handle(VkDevice device, T handle) {
+		return detail::UniqueHandle<T>(handle, [device](T held) { Destroy(device, held, nullptr); });
+	}
+
+	/// one image-layout transition.
+	inline void image_barrier(VkCommandBuffer command, VkImage image, VkImageAspectFlags aspect, VkImageLayout before,
+							  VkImageLayout after, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+							  VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access, std::uint32_t levels = 1,
+							  std::uint32_t layers = 1) {
+		VkImageMemoryBarrier2 barrier{};
+		barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+		barrier.srcStageMask = src_stage;
+		barrier.srcAccessMask = src_access;
+		barrier.dstStageMask = dst_stage;
+		barrier.dstAccessMask = dst_access;
+		barrier.oldLayout = before;
+		barrier.newLayout = after;
+		barrier.image = image;
+		barrier.subresourceRange = {
+			.aspectMask = aspect,
+			.baseMipLevel = 0,
+			.levelCount = levels,
+			.baseArrayLayer = 0,
+			.layerCount = layers,
+		};
+		VkDependencyInfo dependency{};
+		dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+		dependency.imageMemoryBarrierCount = 1;
+		dependency.pImageMemoryBarriers = &barrier;
+		vkCmdPipelineBarrier2(command, &dependency);
+	}
+
+	/// the description of one descriptor binding.
+	[[nodiscard]] constexpr VkDescriptorSetLayoutBinding binding(std::uint32_t number, VkDescriptorType type,
+																 VkShaderStageFlags stages) {
+		return {
+			.binding = number,
+			.descriptorType = type,
+			.descriptorCount = 1,
+			.stageFlags = stages,
+			.pImmutableSamplers = nullptr,
+		};
+	}
+
+	/// creates a descriptor set layout or reports the vulkan failure.
+	[[nodiscard]] inline core::Result<detail::UniqueHandle<VkDescriptorSetLayout>>
+	descriptor_layout(VkDevice device, const std::vector<VkDescriptorSetLayoutBinding>& bindings, const char* action) {
+		VkDescriptorSetLayoutCreateInfo info{};
+		info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+		info.bindingCount = static_cast<std::uint32_t>(bindings.size());
+		info.pBindings = bindings.data();
+		VkDescriptorSetLayout held = VK_NULL_HANDLE;
+		if (const VkResult result = vkCreateDescriptorSetLayout(device, &info, nullptr, &held); result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error(action, result));
+		}
+		return device_handle<VkDescriptorSetLayout, vkDestroyDescriptorSetLayout>(device, held);
+	}
+
+	/// writes the image or sampler entry of one descriptor set.
+	inline void write_image_descriptor(VkDevice device, VkDescriptorSet set, std::uint32_t number,
+									   VkDescriptorType type, VkImageView view, VkSampler sampler,
+									   VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+		VkDescriptorImageInfo image{};
+		image.imageLayout = layout;
+		image.imageView = view;
+		image.sampler = sampler;
+		VkWriteDescriptorSet write{};
+		write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		write.dstSet = set;
+		write.dstBinding = number;
+		write.descriptorCount = 1;
+		write.descriptorType = type;
+		write.pImageInfo = &image;
+		vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+	}
+
+	/// writes one buffer entry of one descriptor set.
+	inline void write_buffer_descriptor(VkDevice device, VkDescriptorSet set, std::uint32_t number,
+										VkDescriptorType type, VkBuffer buffer, VkDeviceSize size) {
+		VkDescriptorBufferInfo bytes{};
+		bytes.buffer = buffer;
+		bytes.offset = 0;
+		bytes.range = size;
+		VkWriteDescriptorSet write{};
+		write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		write.dstSet = set;
+		write.dstBinding = number;
+		write.descriptorCount = 1;
+		write.descriptorType = type;
+		write.pBufferInfo = &bytes;
+		vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+	}
+
+	/// allocates descriptor sets of the given layouts.
+	[[nodiscard]] inline core::Result<std::vector<VkDescriptorSet>>
+	descriptor_sets(VkDevice device, VkDescriptorPool pool, const std::vector<VkDescriptorSetLayout>& layouts,
+					const char* action) {
+		std::vector<VkDescriptorSet> sets(layouts.size(), VK_NULL_HANDLE);
+		if (layouts.empty()) {
+			return sets;
+		}
+		VkDescriptorSetAllocateInfo info{};
+		info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+		info.descriptorPool = pool;
+		info.descriptorSetCount = static_cast<std::uint32_t>(layouts.size());
+		info.pSetLayouts = layouts.data();
+		if (const VkResult result = vkAllocateDescriptorSets(device, &info, sets.data()); result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error(action, result));
+		}
+		return sets;
+	}
+
+	/// sets the negative-height viewport and exact scissor of one target.
+	inline void full_viewport(VkCommandBuffer command, std::uint32_t width, std::uint32_t height) {
+		const VkViewport viewport{
+			.x = 0.0F,
+			.y = static_cast<float>(height),
+			.width = static_cast<float>(width),
+			.height = -static_cast<float>(height),
+			.minDepth = 0.0F,
+			.maxDepth = 1.0F,
+		};
+		const VkRect2D scissor{.offset = {.x = 0, .y = 0}, .extent = {.width = width, .height = height}};
+		vkCmdSetViewport(command, 0, 1, &viewport);
+		vkCmdSetScissor(command, 0, 1, &scissor);
+	}
+
+	/// records one full-screen color pass around its caller's pipeline binds.
+	inline void full_pass(VkCommandBuffer command, VkImageView target, std::uint32_t width, std::uint32_t height) {
+		VkRenderingAttachmentInfo color{};
+		color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+		color.imageView = target;
+		color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		VkRenderingInfo rendering{};
+		rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+		rendering.renderArea = {.offset = {.x = 0, .y = 0}, .extent = {.width = width, .height = height}};
+		rendering.layerCount = 1;
+		rendering.colorAttachmentCount = 1;
+		rendering.pColorAttachments = &color;
+		vkCmdBeginRendering(command, &rendering);
+		full_viewport(command, width, height);
+		vkCmdDraw(command, 3, 1, 0, 0);
+		vkCmdEndRendering(command);
+	}
+
+	/// submits one command buffer and waits for it.
+	[[nodiscard]] inline core::Result<> submit_and_wait(VkQueue queue, VkCommandBuffer command, const char* action) {
+		VkSubmitInfo submit{};
+		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		submit.commandBufferCount = 1;
+		submit.pCommandBuffers = &command;
+		if (const VkResult result = vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE); result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error(action, result));
+		}
+		if (const VkResult result = vkQueueWaitIdle(queue); result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("waiting for a capture submission", result));
+		}
+		return {};
+	}
+
+} // namespace colby::engine::vkutil

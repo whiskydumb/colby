@@ -449,14 +449,28 @@ namespace colby::engine {
 			queue_info_count = 2;
 		}
 
+		VkPhysicalDeviceVulkan13Features supported13{};
+		supported13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+		VkPhysicalDeviceFeatures2 supported{};
+		supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		supported.pNext = &supported13;
+		vkGetPhysicalDeviceFeatures2(choice.device, &supported);
+
 		VkPhysicalDeviceVulkan13Features vulkan13{};
 		vulkan13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
 		vulkan13.dynamicRendering = VK_TRUE;
 		vulkan13.synchronization2 = VK_TRUE;
+		vulkan13.maintenance4 = supported13.maintenance4;
+
+		VkPhysicalDeviceVulkan11Features vulkan11{};
+		vulkan11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+		vulkan11.shaderDrawParameters = VK_TRUE;
+		vulkan11.pNext = &vulkan13;
 
 		VkPhysicalDeviceFeatures2 device_features{};
 		device_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-		device_features.pNext = &vulkan13;
+		device_features.pNext = &vulkan11;
+		device_features.features.samplerAnisotropy = supported.features.samplerAnisotropy;
 
 		const std::array device_extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
 		VkDeviceCreateInfo device_info{};
