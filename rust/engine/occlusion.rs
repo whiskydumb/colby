@@ -505,9 +505,29 @@ impl Occlusion {
 	///
 	/// @param device - to build the staging buffer on
 	/// @param queue - to submit the copy on
-	#[cfg(test)]
 	pub(crate) fn values(&self, device: &Device, queue: &Queue) -> Option<Vec<[f32; 2]>> {
 		let texture = self.done()?.texture();
+		let bytes = crate::depth::copied_out(device, queue, texture, TextureAspect::All, 8)?;
+
+		Some(
+			bytes
+				.chunks_exact(8)
+				.map(|texel| {
+					[0, 4].map(|at| {
+						texel
+							.get(at..at + 4)
+							.and_then(|four| four.try_into().ok())
+							.map_or(0.0, f32::from_le_bytes)
+					})
+				})
+				.collect(),
+		)
+	}
+
+	/// What the estimate wrote before the average, for the golden harness's
+	/// separation of shader arithmetic from the averaging pass.
+	pub(crate) fn raw_values(&self, device: &Device, queue: &Queue) -> Option<Vec<[f32; 2]>> {
+		let texture = self.buffers.as_ref()?.raw.texture();
 		let bytes = crate::depth::copied_out(device, queue, texture, TextureAspect::All, 8)?;
 
 		Some(
@@ -672,11 +692,7 @@ fn buffers(
 
 /// The copy bit a test reads a buffer back through: a test's and only a test's.
 const fn copied() -> TextureUsages {
-	if cfg!(test) {
-		TextureUsages::COPY_SRC
-	} else {
-		TextureUsages::empty()
-	}
+	TextureUsages::COPY_SRC
 }
 
 /// One pass over one triangle covering its target, cleared to a share of one

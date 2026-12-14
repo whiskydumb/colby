@@ -123,6 +123,16 @@ namespace colby::engine {
 		};
 		static_assert(sizeof(Finish) == 64);
 
+		struct OcclusionTuning {
+			float view_x[4]{};
+			float view_y[4]{};
+			float view_z[4]{};
+			float lens[4]{};
+			float size[4]{};
+		};
+		static_assert(sizeof(OcclusionTuning) == 80);
+		constexpr float OCCLUSION_RADIUS = 0.5F;
+
 		/// one mip chain waiting for its copy into device memory.
 		struct UploadedTexture {
 			VmaImage image;
@@ -480,12 +490,12 @@ namespace colby::engine {
 		}
 
 		/// the two static mesh pipelines of this slice.
-		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>> mesh_pipeline(VkDevice device, VkPipelineLayout layout,
-																			 VkShaderModule shader,
-																			 const char* fragment, VkFormat format,
-																			 VkFormat depth_format) {
+		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>>
+		mesh_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule shader, const char* fragment,
+					  VkFormat format, VkFormat depth_format, std::uint32_t color_count = 1) {
 			const auto& vertex_layout = vkutil::static_mesh_vertex_input();
 			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
+			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeroed vulkan structs are required
 			std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
 			stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 			stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -515,6 +525,7 @@ namespace colby::engine {
 			raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
 			raster.lineWidth = 1.0F;
 			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
+			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeroed vulkan structs are required
 			VkPipelineMultisampleStateCreateInfo multisample{};
 			multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
 			multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -530,8 +541,9 @@ namespace colby::engine {
 								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_A_BIT);
 			VkPipelineColorBlendStateCreateInfo blending{};
 			blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-			blending.attachmentCount = 1;
-			blending.pAttachments = &color;
+			const std::array colors{color, color};
+			blending.attachmentCount = color_count;
+			blending.pAttachments = colors.data();
 			const std::array dynamic{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
 			VkPipelineDynamicStateCreateInfo dynamic_state{};
 			dynamic_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
@@ -539,8 +551,9 @@ namespace colby::engine {
 			dynamic_state.pDynamicStates = dynamic.data();
 			VkPipelineRenderingCreateInfo rendering{};
 			rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-			rendering.colorAttachmentCount = 1;
-			rendering.pColorAttachmentFormats = &format;
+			const std::array formats{format, format};
+			rendering.colorAttachmentCount = color_count;
+			rendering.pColorAttachmentFormats = formats.data();
 			rendering.depthAttachmentFormat = depth_format;
 			VkGraphicsPipelineCreateInfo info{};
 			info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -560,6 +573,77 @@ namespace colby::engine {
 			if (const VkResult result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &held);
 				result != VK_SUCCESS) {
 				return std::unexpected(detail::vk_error("creating a scene pipeline", result));
+			}
+			return vkutil::device_handle<VkPipeline, vkDestroyPipeline>(device, held);
+		}
+		/// one full-screen triangle pipeline of the sky-visibility passes.
+		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>>
+		screen_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule shader, const char* fragment) {
+			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeroed vulkan structs are required
+			std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+			stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+			stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+			stages[0].module = shader;
+			stages[0].pName = "vertex_screen";
+			stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+			stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+			stages[1].module = shader;
+			stages[1].pName = fragment;
+			VkPipelineVertexInputStateCreateInfo vertex_input{};
+			vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+			VkPipelineInputAssemblyStateCreateInfo assembly{};
+			assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+			assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+			VkPipelineViewportStateCreateInfo viewport{};
+			viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+			viewport.viewportCount = 1;
+			viewport.scissorCount = 1;
+			VkPipelineRasterizationStateCreateInfo raster{};
+			raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+			raster.polygonMode = VK_POLYGON_MODE_FILL;
+			raster.cullMode = VK_CULL_MODE_NONE;
+			raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+			raster.lineWidth = 1.0F;
+			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeroed vulkan structs are required
+			VkPipelineMultisampleStateCreateInfo multisample{};
+			multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+			multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+			VkPipelineColorBlendAttachmentState color{};
+			color.colorWriteMask = static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_R_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_G_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_B_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_A_BIT);
+			VkPipelineColorBlendStateCreateInfo blending{};
+			blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+			blending.attachmentCount = 1;
+			blending.pAttachments = &color;
+			const std::array dynamic{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+			VkPipelineDynamicStateCreateInfo dynamic_state{};
+			dynamic_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+			dynamic_state.dynamicStateCount = static_cast<std::uint32_t>(dynamic.size());
+			dynamic_state.pDynamicStates = dynamic.data();
+			const VkFormat format = VK_FORMAT_R32G32_SFLOAT;
+			VkPipelineRenderingCreateInfo rendering{};
+			rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+			rendering.colorAttachmentCount = 1;
+			rendering.pColorAttachmentFormats = &format;
+			VkGraphicsPipelineCreateInfo info{};
+			info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+			info.pNext = &rendering;
+			info.stageCount = 2;
+			info.pStages = stages.data();
+			info.pVertexInputState = &vertex_input;
+			info.pInputAssemblyState = &assembly;
+			info.pViewportState = &viewport;
+			info.pRasterizationState = &raster;
+			info.pMultisampleState = &multisample;
+			info.pColorBlendState = &blending;
+			info.pDynamicState = &dynamic_state;
+			info.layout = layout;
+			VkPipeline held = VK_NULL_HANDLE;
+			if (const VkResult result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &held);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("creating an occlusion pipeline", result));
 			}
 			return vkutil::device_handle<VkPipeline, vkDestroyPipeline>(device, held);
 		}
@@ -600,6 +684,38 @@ namespace colby::engine {
 		detail::UniqueHandle<VkShaderModule> shader;
 		detail::UniqueHandle<VkPipeline> opaque_pipeline;
 		detail::UniqueHandle<VkPipeline> masked_pipeline;
+		detail::UniqueHandle<VkPipeline> prepass_opaque_pipeline;
+		detail::UniqueHandle<VkPipeline> prepass_masked_pipeline;
+		VmaImage prepass_depth;
+		detail::UniqueHandle<VkImageView> prepass_depth_view;
+		VmaImage prepass_surfaces;
+		detail::UniqueHandle<VkImageView> prepass_surfaces_view;
+		VmaImage prepass_material;
+		detail::UniqueHandle<VkImageView> prepass_material_view;
+		bool prepass_created = false;
+		bool prepass_started = false;
+		detail::UniqueHandle<VkShaderModule> occlusion_shader;
+		detail::UniqueHandle<VkDescriptorSetLayout> occlusion_numbers_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> occlusion_prepass_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> occlusion_raw_layout;
+		detail::UniqueHandle<VkPipelineLayout> occlusion_estimate_layout;
+		detail::UniqueHandle<VkPipelineLayout> occlusion_blur_layout;
+		detail::UniqueHandle<VkPipeline> occlusion_estimate_pipeline;
+		detail::UniqueHandle<VkPipeline> occlusion_blur_pipeline;
+		VmaBuffer occlusion_tuning;
+		VmaImage occlusion_raw;
+		detail::UniqueHandle<VkImageView> occlusion_raw_view;
+		VmaImage occlusion_done;
+		detail::UniqueHandle<VkImageView> occlusion_done_view;
+		VkDescriptorSet occlusion_numbers_set = VK_NULL_HANDLE;
+		VkDescriptorSet occlusion_prepass_set = VK_NULL_HANDLE;
+		VkDescriptorSet occlusion_raw_set = VK_NULL_HANDLE;
+		bool occlusion_created = false;
+		bool occlusion_started = false;
+		bool occlusion_bound = false;
+		std::uint32_t occlusion_width = 0;
+		std::uint32_t occlusion_height = 0;
+		SceneNumericBuffers numeric;
 		detail::UniqueHandle<VkDescriptorPool> descriptor_pool;
 		VkDescriptorSet frame_set = VK_NULL_HANDLE;
 		VkDescriptorSet joints_set = VK_NULL_HANDLE;
@@ -620,10 +736,97 @@ namespace colby::engine {
 		}
 	};
 
-	core::Result<std::unique_ptr<SceneRenderer>> SceneRenderer::create(Gpu& gpu,
-																	   const std::filesystem::path& shader_path,
-																	   const std::filesystem::path& shadow_shader_path,
-																	   std::uint32_t width, std::uint32_t height) {
+	namespace {
+		/// the exact widening of one half-precision bit pattern into f32.
+		[[nodiscard]] float half_into(std::uint16_t bits) {
+			const auto sign = static_cast<float>((bits & 0x8000U) != 0U ? -1.0 : 1.0);
+			const std::uint32_t exponent = (static_cast<std::uint32_t>(bits) >> 10U) & 0x1FU;
+			const std::uint32_t mantissa = static_cast<std::uint32_t>(bits) & 0x03FFU;
+			if (exponent == 0U) {
+				return sign * std::ldexp(static_cast<float>(mantissa), -24);
+			}
+			if (exponent == 0x1FU) {
+				if (mantissa == 0U) {
+					return sign * INFINITY;
+				}
+				return std::bit_cast<float>(0x7F800000U | (mantissa << 13U) |
+											((bits & 0x8000U) != 0U ? 0x80000000U : 0U));
+			}
+			return sign * std::ldexp(static_cast<float>(1024U + mantissa), static_cast<int>(exponent) - 25);
+		}
+
+		/// one tight copy of a shader-readable image, with its layout put back.
+		[[nodiscard]] Result<std::vector<std::uint8_t>> copied_image(const SceneRenderer::Impl& impl, VkImage image,
+																	 VkImageAspectFlags aspect, std::uint32_t width,
+																	 std::uint32_t height, std::size_t bytes,
+																	 const char* action) {
+			const Gpu& gpu = *impl.gpu;
+			VmaAllocator allocator = gpu.allocator();
+			auto readback = vma_detail::buffer(allocator, nullptr, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, action);
+			if (!readback) {
+				return std::unexpected(readback.error());
+			}
+			if (const VkResult result = vkResetCommandBuffer(impl.command, 0); result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("resetting the numeric copy", result));
+			}
+			VkCommandBufferBeginInfo begin{};
+			begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+			begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+			if (const VkResult result = vkBeginCommandBuffer(impl.command, &begin); result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("beginning the numeric copy", result));
+			}
+			vkutil::image_barrier(impl.command, image, aspect, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+								  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+								  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+								  VK_ACCESS_2_TRANSFER_READ_BIT);
+			VkBufferImageCopy copy{};
+			copy.imageSubresource = {
+				.aspectMask = aspect,
+				.mipLevel = 0,
+				.baseArrayLayer = 0,
+				.layerCount = 1,
+			};
+			copy.imageExtent = {.width = width, .height = height, .depth = 1};
+			vkCmdCopyImageToBuffer(impl.command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback->get(), 1,
+								   &copy);
+			vkutil::image_barrier(impl.command, image, aspect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+								  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+								  VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+								  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			if (const VkResult result = vkEndCommandBuffer(impl.command); result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("ending the numeric copy", result));
+			}
+			if (auto submitted =
+					vkutil::submit_and_wait(gpu.graphics_queue(), impl.command, "submitting the numeric copy");
+				!submitted) {
+				return std::unexpected(submitted.error());
+			}
+			vmaInvalidateAllocation(allocator, readback->allocation(), 0, VK_WHOLE_SIZE);
+			void* mapped = nullptr;
+			if (const VkResult result = vmaMapMemory(allocator, readback->allocation(), &mapped);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("mapping the numeric copy", result));
+			}
+			std::vector<std::uint8_t> out(bytes);
+			std::memcpy(out.data(), mapped, bytes);
+			vmaUnmapMemory(allocator, readback->allocation());
+			return out;
+		}
+
+		[[nodiscard]] std::uint32_t little_u32(const std::uint8_t* bytes) {
+			return static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8U) |
+				   (static_cast<std::uint32_t>(bytes[2]) << 16U) | (static_cast<std::uint32_t>(bytes[3]) << 24U);
+		}
+
+		[[nodiscard]] std::uint16_t little_u16(const std::uint8_t* bytes) {
+			return static_cast<std::uint16_t>(static_cast<std::uint32_t>(bytes[0]) |
+											  (static_cast<std::uint32_t>(bytes[1]) << 8U));
+		}
+	} // namespace
+
+	core::Result<std::unique_ptr<SceneRenderer>> SceneRenderer::create(
+		Gpu& gpu, const std::filesystem::path& shader_path, const std::filesystem::path& shadow_shader_path,
+		const std::filesystem::path& occlusion_shader_path, std::uint32_t width, std::uint32_t height) {
 		auto impl = std::make_unique<Impl>();
 		impl->gpu = &gpu;
 		impl->width = width;
@@ -766,6 +969,64 @@ namespace colby::engine {
 		COLBY_SCENE_TAKE(impl->masked_pipeline,
 						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_masked",
 									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT));
+		COLBY_SCENE_TAKE(impl->prepass_opaque_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_prepass",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 2));
+		COLBY_SCENE_TAKE(impl->prepass_masked_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_prepass_masked",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 2));
+
+		COLBY_SCENE_TAKE(impl->occlusion_numbers_layout,
+						 vkutil::descriptor_layout(
+							 device,
+							 {vkutil::binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_SHADER_STAGE_FRAGMENT_BIT)},
+							 "creating the occlusion numbers layout"));
+		COLBY_SCENE_TAKE(impl->occlusion_prepass_layout,
+						 vkutil::descriptor_layout(
+							 device,
+							 {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT),
+							  vkutil::binding(1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT)},
+							 "creating the occlusion prepass layout"));
+		COLBY_SCENE_TAKE(impl->occlusion_raw_layout,
+						 vkutil::descriptor_layout(
+							 device,
+							 {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT)},
+							 "creating the occlusion raw layout"));
+		const auto occlusion_layout = [device](const std::vector<VkDescriptorSetLayout>& layouts, const char* action) {
+			VkPipelineLayoutCreateInfo info{};
+			info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+			info.setLayoutCount = static_cast<std::uint32_t>(layouts.size());
+			info.pSetLayouts = layouts.data();
+			VkPipelineLayout held = VK_NULL_HANDLE;
+			if (const VkResult result = vkCreatePipelineLayout(device, &info, nullptr, &held); result != VK_SUCCESS) {
+				return core::Result<detail::UniqueHandle<VkPipelineLayout>>(
+					std::unexpected(detail::vk_error(action, result)));
+			}
+			return core::Result<detail::UniqueHandle<VkPipelineLayout>>(
+				vkutil::device_handle<VkPipelineLayout, vkDestroyPipelineLayout>(device, held));
+		};
+		COLBY_SCENE_TAKE(impl->occlusion_estimate_layout,
+						 occlusion_layout({impl->occlusion_numbers_layout.get(), impl->occlusion_prepass_layout.get()},
+										  "creating the occlusion estimate layout"));
+		COLBY_SCENE_TAKE(impl->occlusion_blur_layout,
+						 occlusion_layout({impl->occlusion_numbers_layout.get(), impl->occlusion_prepass_layout.get(),
+										   impl->occlusion_raw_layout.get()},
+										  "creating the occlusion blur layout"));
+		auto occlusion_loaded = shader::create_shader_module(device, occlusion_shader_path);
+		if (!occlusion_loaded) {
+			return std::unexpected(occlusion_loaded.error());
+		}
+		impl->occlusion_shader =
+			vkutil::device_handle<VkShaderModule, vkDestroyShaderModule>(device, *occlusion_loaded);
+		COLBY_SCENE_TAKE(
+			impl->occlusion_estimate_pipeline,
+			screen_pipeline(device, impl->occlusion_estimate_layout.get(), *occlusion_loaded, "fragment_estimate"));
+		COLBY_SCENE_TAKE(impl->occlusion_blur_pipeline, screen_pipeline(device, impl->occlusion_blur_layout.get(),
+																		*occlusion_loaded, "fragment_blur"));
+		const std::array<std::uint8_t, 80> empty_tuning{};
+		COLBY_SCENE_TAKE(impl->occlusion_tuning,
+						 vma_detail::buffer(allocator, empty_tuning.data(), empty_tuning.size(),
+											VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "creating the occlusion tuning"));
 
 		const std::array pool_sizes{
 			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 128},
@@ -788,6 +1049,7 @@ namespace colby::engine {
 		const std::vector<VkDescriptorSetLayout> set_layouts{
 			impl->frame_layout.get(),
 			impl->joints_layout.get(),
+			impl->occlusion_numbers_layout.get(),
 		};
 		auto sets = vkutil::descriptor_sets(device, impl->descriptor_pool.get(), set_layouts,
 											"allocating the scene frame sets");
@@ -796,6 +1058,7 @@ namespace colby::engine {
 		}
 		impl->frame_set = (*sets)[0];
 		impl->joints_set = (*sets)[1];
+		impl->occlusion_numbers_set = (*sets)[2];
 		vkutil::write_buffer_descriptor(device, impl->frame_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 										impl->globals_buffer.get(), sizeof(Globals));
 		vkutil::write_image_descriptor(device, impl->frame_set, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -826,6 +1089,8 @@ namespace colby::engine {
 									   impl->probes.view.get(), VK_NULL_HANDLE);
 		vkutil::write_buffer_descriptor(device, impl->joints_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 										impl->joints_buffer.get(), 64);
+		vkutil::write_buffer_descriptor(device, impl->occlusion_numbers_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+										impl->occlusion_tuning.get(), 80);
 		// NOLINTNEXTLINE(clang-analyzer-core.StackAddressEscape)
 		return std::unique_ptr<SceneRenderer>(new SceneRenderer(std::move(impl)));
 	}
@@ -833,6 +1098,7 @@ namespace colby::engine {
 	SceneRenderer::SceneRenderer(std::unique_ptr<Impl> impl): impl_(std::move(impl)) { }
 	SceneRenderer::~SceneRenderer() = default;
 
+	// NOLINTNEXTLINE(readability-function-size): the rust pass order is intentionally one frame procedure
 	core::Result<> SceneRenderer::render(const SceneDescription& scene, PostChain& post) {
 		Impl& impl = *impl_;
 		const Gpu& gpu = *impl.gpu;
@@ -1333,6 +1599,123 @@ namespace colby::engine {
 			shadow_instances = std::move(*created);
 		}
 
+		const bool preparing = scene.occlusion && scene.occlusion_strength > 0.0F;
+		if (preparing && !impl.prepass_created) {
+			const VkImageUsageFlags color_usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+												  static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
+												  static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+			const VkImageUsageFlags depth_usage =
+				static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) |
+				static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
+				static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+			COLBY_SCENE_TAKE(impl.prepass_depth,
+							 vma_detail::image(allocator, impl.width, impl.height, VK_FORMAT_D32_SFLOAT, depth_usage,
+											   "creating the prepass depth"));
+			COLBY_SCENE_TAKE(
+				impl.prepass_depth_view,
+				vma_detail::view(device, impl.prepass_depth.get(), VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT));
+			COLBY_SCENE_TAKE(impl.prepass_surfaces,
+							 vma_detail::image(allocator, impl.width, impl.height, VK_FORMAT_R16G16B16A16_SFLOAT,
+											   color_usage, "creating the prepass surfaces"));
+			COLBY_SCENE_TAKE(impl.prepass_surfaces_view,
+							 vma_detail::view(device, impl.prepass_surfaces.get(), VK_FORMAT_R16G16B16A16_SFLOAT,
+											  VK_IMAGE_ASPECT_COLOR_BIT));
+			COLBY_SCENE_TAKE(impl.prepass_material,
+							 vma_detail::image(allocator, impl.width, impl.height, VK_FORMAT_R16G16B16A16_SFLOAT,
+											   color_usage, "creating the prepass material"));
+			COLBY_SCENE_TAKE(impl.prepass_material_view,
+							 vma_detail::view(device, impl.prepass_material.get(), VK_FORMAT_R16G16B16A16_SFLOAT,
+											  VK_IMAGE_ASPECT_COLOR_BIT));
+			impl.prepass_created = true;
+			impl.prepass_started = false;
+		}
+
+		if (preparing && !impl.occlusion_created) {
+			impl.occlusion_width = (impl.width + 1U) / 2U;
+			impl.occlusion_height = (impl.height + 1U) / 2U;
+			const VkImageUsageFlags usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+											static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
+											static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+			COLBY_SCENE_TAKE(impl.occlusion_raw,
+							 vma_detail::image(allocator, impl.occlusion_width, impl.occlusion_height,
+											   VK_FORMAT_R32G32_SFLOAT, usage, "creating the raw occlusion"));
+			COLBY_SCENE_TAKE(
+				impl.occlusion_raw_view,
+				vma_detail::view(device, impl.occlusion_raw.get(), VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT));
+			COLBY_SCENE_TAKE(impl.occlusion_done,
+							 vma_detail::image(allocator, impl.occlusion_width, impl.occlusion_height,
+											   VK_FORMAT_R32G32_SFLOAT, usage, "creating the occlusion"));
+			COLBY_SCENE_TAKE(impl.occlusion_done_view,
+							 vma_detail::view(device, impl.occlusion_done.get(), VK_FORMAT_R32G32_SFLOAT,
+											  VK_IMAGE_ASPECT_COLOR_BIT));
+			auto occlusion_sets =
+				vkutil::descriptor_sets(device, impl.descriptor_pool.get(),
+										{impl.occlusion_prepass_layout.get(), impl.occlusion_raw_layout.get()},
+										"allocating the occlusion sets");
+			if (!occlusion_sets) {
+				return std::unexpected(occlusion_sets.error());
+			}
+			impl.occlusion_prepass_set = (*occlusion_sets)[0];
+			impl.occlusion_raw_set = (*occlusion_sets)[1];
+			vkutil::write_image_descriptor(device, impl.occlusion_prepass_set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.prepass_depth_view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, impl.occlusion_prepass_set, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.prepass_surfaces_view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, impl.occlusion_raw_set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.occlusion_raw_view.get(), VK_NULL_HANDLE);
+			impl.occlusion_created = true;
+			impl.occlusion_started = false;
+		}
+		if (preparing) {
+			float strength = scene.occlusion_strength;
+			if (std::isnan(strength)) {
+				strength = 1.0F;
+			}
+			strength = std::clamp(strength, 0.0F, 1.0F);
+			const Mat4 view_matrix = scene.camera.view();
+			const Mat4 projection_matrix = scene.camera.projection(aspect);
+			OcclusionTuning tuning;
+			const Vec4 view_x = row_of(view_matrix, 0);
+			const Vec4 view_y = row_of(view_matrix, 1);
+			const Vec4 view_z = row_of(view_matrix, 2);
+			tuning.view_x[0] = view_x.x;
+			tuning.view_x[1] = view_x.y;
+			tuning.view_x[2] = view_x.z;
+			tuning.view_x[3] = view_x.w;
+			tuning.view_y[0] = view_y.x;
+			tuning.view_y[1] = view_y.y;
+			tuning.view_y[2] = view_y.z;
+			tuning.view_y[3] = view_y.w;
+			tuning.view_z[0] = view_z.x;
+			tuning.view_z[1] = view_z.y;
+			tuning.view_z[2] = view_z.z;
+			tuning.view_z[3] = view_z.w;
+			tuning.lens[0] = projection_matrix[0][0];
+			tuning.lens[1] = projection_matrix[1][1];
+			tuning.lens[2] = projection_matrix[2][2];
+			tuning.lens[3] = projection_matrix[3][2];
+			tuning.size[0] = static_cast<float>(impl.width);
+			tuning.size[1] = static_cast<float>(impl.height);
+			tuning.size[2] = OCCLUSION_RADIUS;
+			tuning.size[3] = strength;
+			void* tuning_mapped = nullptr;
+			if (const VkResult result = vmaMapMemory(allocator, impl.occlusion_tuning.allocation(), &tuning_mapped);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("mapping the occlusion tuning", result));
+			}
+			std::memcpy(tuning_mapped, &tuning, sizeof(tuning));
+			vmaUnmapMemory(allocator, impl.occlusion_tuning.allocation());
+			if (!impl.occlusion_bound) {
+				vkutil::write_image_descriptor(device, impl.frame_set, 8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+											   impl.occlusion_done_view.get(), VK_NULL_HANDLE);
+				impl.occlusion_bound = true;
+			}
+		} else if (impl.occlusion_bound) {
+			vkutil::write_image_descriptor(device, impl.frame_set, 8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.occlusion.view.get(), VK_NULL_HANDLE);
+			impl.occlusion_bound = false;
+		}
+
 		if (const VkResult result = vkResetCommandBuffer(impl.command, 0); result != VK_SUCCESS) {
 			return std::unexpected(detail::vk_error("resetting the scene command buffer", result));
 		}
@@ -1496,6 +1879,158 @@ namespace colby::engine {
 			}
 			impl.maps->record_sample_transition(impl.command);
 		}
+		if (preparing) {
+			const VkImageLayout before =
+				impl.prepass_started ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+			const VkPipelineStageFlags2 before_stage =
+				impl.prepass_started ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+			const VkAccessFlags2 before_access = impl.prepass_started ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0;
+			for (VkImage image : {impl.prepass_surfaces.get(), impl.prepass_material.get()}) {
+				vkutil::image_barrier(impl.command, image, VK_IMAGE_ASPECT_COLOR_BIT, before,
+									  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, before_stage, before_access,
+									  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+									  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+			}
+			vkutil::image_barrier(impl.command, impl.prepass_depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT, before,
+								  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, before_stage, before_access,
+								  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+								  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+			std::array<VkRenderingAttachmentInfo, 2> prepass_colors{};
+			for (std::size_t index = 0; index < prepass_colors.size(); ++index) {
+				prepass_colors[index].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+				prepass_colors[index].imageView =
+					index == 0 ? impl.prepass_surfaces_view.get() : impl.prepass_material_view.get();
+				prepass_colors[index].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+				prepass_colors[index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+				prepass_colors[index].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+			}
+			VkRenderingAttachmentInfo prepass_depth{};
+			prepass_depth.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+			prepass_depth.imageView = impl.prepass_depth_view.get();
+			prepass_depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+			prepass_depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+			prepass_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+			prepass_depth.clearValue.depthStencil.depth = 1.0F;
+			VkRenderingInfo prepass_pass{};
+			prepass_pass.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+			prepass_pass.renderArea = {
+				.offset = {.x = 0, .y = 0},
+				.extent = {.width = impl.width, .height = impl.height},
+			};
+			prepass_pass.layerCount = 1;
+			prepass_pass.colorAttachmentCount = static_cast<std::uint32_t>(prepass_colors.size());
+			prepass_pass.pColorAttachments = prepass_colors.data();
+			prepass_pass.pDepthAttachment = &prepass_depth;
+			vkCmdBeginRendering(impl.command, &prepass_pass);
+			vkutil::full_viewport(impl.command, impl.width, impl.height);
+			vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 0, 1,
+									&impl.frame_set, 0, nullptr);
+			VkDescriptorSet shadow_set = impl.maps->sample_set();
+			vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 2, 1,
+									&shadow_set, 0, nullptr);
+			vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 3, 1,
+									&impl.joints_set, 0, nullptr);
+			if (instances.get() != VK_NULL_HANDLE) {
+				const VkDeviceSize zero = 0;
+				VkBuffer instance_buffer = instances.get();
+				vkCmdBindVertexBuffers(impl.command, 1, 1, &instance_buffer, &zero);
+			}
+			VkPipeline prepared_pipeline = VK_NULL_HANDLE;
+			for (const Batch& batch : batches) {
+				if (batch.mesh >= impl.meshes.size() || batch.material >= impl.materials.size()) {
+					continue;
+				}
+				const GpuMesh& mesh = impl.meshes[batch.mesh];
+				const GpuMaterial& material = impl.materials[batch.material];
+				VkPipeline pipeline = batch.blend == Blend::Mask ? impl.prepass_masked_pipeline.get() :
+																   impl.prepass_opaque_pipeline.get();
+				if (pipeline != prepared_pipeline) {
+					vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+					prepared_pipeline = pipeline;
+				}
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 1, 1,
+										&material.set, 0, nullptr);
+				const std::array vertex_buffers{
+					mesh.vertices.get(),
+					instances.get(),
+					mesh.paint.get() != VK_NULL_HANDLE ? mesh.paint.get() : impl.plain_buffer.get(),
+				};
+				const std::array<VkDeviceSize, 3> offsets{0, 0, 0};
+				vkCmdBindVertexBuffers(impl.command, 0, 1, vertex_buffers.data(), offsets.data());
+				vkCmdBindVertexBuffers(impl.command, 2, 1, &vertex_buffers[2], &offsets[2]);
+				vkCmdBindIndexBuffer(impl.command, mesh.indices.get(), 0, VK_INDEX_TYPE_UINT32);
+				vkCmdDrawIndexed(impl.command, mesh.index_count, batch.count, 0, 0, batch.first);
+			}
+			vkCmdEndRendering(impl.command);
+			for (VkImage image : {impl.prepass_surfaces.get(), impl.prepass_material.get()}) {
+				vkutil::image_barrier(
+					impl.command, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+					VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+					VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			}
+			vkutil::image_barrier(impl.command, impl.prepass_depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT,
+								  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+								  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+								  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+								  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			impl.prepass_started = true;
+		}
+
+		if (preparing) {
+			const VkImageLayout before =
+				impl.occlusion_started ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+			const VkPipelineStageFlags2 before_stage =
+				impl.occlusion_started ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+			const VkAccessFlags2 before_access = impl.occlusion_started ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0;
+			const auto color_pass = [&](VkImage image, VkImageView view, VkPipeline pipeline, VkPipelineLayout layout,
+										bool blur) {
+				vkutil::image_barrier(impl.command, image, VK_IMAGE_ASPECT_COLOR_BIT, before,
+									  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, before_stage, before_access,
+									  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+									  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+				VkRenderingAttachmentInfo target{};
+				target.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+				target.imageView = view;
+				target.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+				target.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+				target.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+				target.clearValue.color.float32[0] = 1.0F;
+				VkRenderingInfo pass{};
+				pass.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+				pass.renderArea = {
+					.offset = {.x = 0, .y = 0},
+					.extent = {.width = impl.occlusion_width, .height = impl.occlusion_height},
+				};
+				pass.layerCount = 1;
+				pass.colorAttachmentCount = 1;
+				pass.pColorAttachments = &target;
+				vkCmdBeginRendering(impl.command, &pass);
+				vkutil::full_viewport(impl.command, impl.occlusion_width, impl.occlusion_height);
+				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+										&impl.occlusion_numbers_set, 0, nullptr);
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1,
+										&impl.occlusion_prepass_set, 0, nullptr);
+				if (blur) {
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1,
+											&impl.occlusion_raw_set, 0, nullptr);
+				}
+				vkCmdDraw(impl.command, 3, 1, 0, 0);
+				vkCmdEndRendering(impl.command);
+				vkutil::image_barrier(
+					impl.command, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+					VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+					VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			};
+			color_pass(impl.occlusion_raw.get(), impl.occlusion_raw_view.get(), impl.occlusion_estimate_pipeline.get(),
+					   impl.occlusion_estimate_layout.get(), false);
+			color_pass(impl.occlusion_done.get(), impl.occlusion_done_view.get(), impl.occlusion_blur_pipeline.get(),
+					   impl.occlusion_blur_layout.get(), true);
+			impl.occlusion_started = true;
+		}
+
 		impl.maps->record_sample_transition(impl.command);
 
 		post.prepare_target(impl.command);
@@ -1526,7 +2061,10 @@ namespace colby::engine {
 		depth.clearValue.depthStencil.depth = 1.0F;
 		VkRenderingInfo rendering{};
 		rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-		rendering.renderArea = {.offset = {.x = 0, .y = 0}, .extent = {.width = impl.width, .height = impl.height}};
+		rendering.renderArea = {
+			.offset = {.x = 0, .y = 0},
+			.extent = {.width = impl.width, .height = impl.height},
+		};
 		rendering.layerCount = 1;
 		rendering.colorAttachmentCount = 1;
 		rendering.pColorAttachments = &color;
@@ -1586,6 +2124,82 @@ namespace colby::engine {
 			return std::unexpected(submitted.error());
 		}
 		return {};
+	}
+
+	core::Result<SceneNumericBuffers> SceneRenderer::numeric_buffers() {
+		const Impl& impl = *impl_;
+		if (!impl.prepass_created || !impl.prepass_started) {
+			return std::unexpected(core::Error::graphics("the prepass has not been drawn"));
+		}
+		const std::size_t texels = static_cast<std::size_t>(impl.width) * impl.height;
+		SceneNumericBuffers out;
+		out.width = impl.width;
+		out.height = impl.height;
+		auto depth_bytes = copied_image(impl, impl.prepass_depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT, impl.width,
+										impl.height, texels * 4U, "copying the prepass depth");
+		if (!depth_bytes) {
+			return std::unexpected(depth_bytes.error());
+		}
+		out.prepass_depth.resize(texels);
+		for (std::size_t index = 0; index < texels; ++index) {
+			out.prepass_depth[index] = std::bit_cast<float>(little_u32(depth_bytes->data() + (index * 4U)));
+		}
+		auto surface_bytes = copied_image(impl, impl.prepass_surfaces.get(), VK_IMAGE_ASPECT_COLOR_BIT, impl.width,
+										  impl.height, texels * 8U, "copying the prepass surfaces");
+		if (!surface_bytes) {
+			return std::unexpected(surface_bytes.error());
+		}
+		out.prepass_surfaces.resize(texels);
+		for (std::size_t index = 0; index < texels; ++index) {
+			for (std::size_t channel = 0; channel < 4; ++channel) {
+				out.prepass_surfaces[index][channel] =
+					half_into(little_u16(surface_bytes->data() + (index * 8U) + (channel * 2U)));
+			}
+		}
+		auto material_bytes = copied_image(impl, impl.prepass_material.get(), VK_IMAGE_ASPECT_COLOR_BIT, impl.width,
+										   impl.height, texels * 8U, "copying the prepass material");
+		if (!material_bytes) {
+			return std::unexpected(material_bytes.error());
+		}
+		out.prepass_material.resize(texels);
+		for (std::size_t index = 0; index < texels; ++index) {
+			for (std::size_t channel = 0; channel < 4; ++channel) {
+				out.prepass_material[index][channel] =
+					half_into(little_u16(material_bytes->data() + (index * 8U) + (channel * 2U)));
+			}
+		}
+		if (impl.occlusion_started) {
+			const std::size_t half_texels = static_cast<std::size_t>(impl.occlusion_width) * impl.occlusion_height;
+			auto occlusion_bytes =
+				copied_image(impl, impl.occlusion_done.get(), VK_IMAGE_ASPECT_COLOR_BIT, impl.occlusion_width,
+							 impl.occlusion_height, half_texels * 8U, "copying the occlusion values");
+			if (!occlusion_bytes) {
+				return std::unexpected(occlusion_bytes.error());
+			}
+			out.occlusion_width = impl.occlusion_width;
+			out.occlusion_height = impl.occlusion_height;
+			out.occlusion.resize(half_texels);
+			for (std::size_t index = 0; index < half_texels; ++index) {
+				for (std::size_t channel = 0; channel < 2; ++channel) {
+					out.occlusion[index][channel] =
+						std::bit_cast<float>(little_u32(occlusion_bytes->data() + (index * 8U) + (channel * 4U)));
+				}
+			}
+			auto raw_bytes =
+				copied_image(impl, impl.occlusion_raw.get(), VK_IMAGE_ASPECT_COLOR_BIT, impl.occlusion_width,
+							 impl.occlusion_height, half_texels * 8U, "copying the raw occlusion values");
+			if (!raw_bytes) {
+				return std::unexpected(raw_bytes.error());
+			}
+			out.occlusion_raw.resize(half_texels);
+			for (std::size_t index = 0; index < half_texels; ++index) {
+				for (std::size_t channel = 0; channel < 2; ++channel) {
+					out.occlusion_raw[index][channel] =
+						std::bit_cast<float>(little_u32(raw_bytes->data() + (index * 8U) + (channel * 4U)));
+				}
+			}
+		}
+		return out;
 	}
 
 	// NOLINTEND(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays,cppcoreguidelines-pro-bounds-array-to-pointer-decay)

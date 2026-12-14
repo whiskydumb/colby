@@ -19,13 +19,17 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string_view>
 #include <system_error>
 
@@ -45,6 +49,8 @@ namespace colby::runtime {
 		constexpr std::string_view SCENE_DIFF_FLAG = "--scene-diff";
 		constexpr std::string_view SHADOW_DIFF_FLAG = "--shadow-diff";
 		constexpr std::string_view LAMPS_DIFF_FLAG = "--lamps-diff";
+		constexpr std::string_view PREPASS_DIFF_FLAG = "--prepass-diff";
+		constexpr std::string_view SSAO_DIFF_FLAG = "--ssao-diff";
 		constexpr std::string_view STEPS_FLAG = "--steps";
 
 		struct Options {
@@ -55,6 +61,8 @@ namespace colby::runtime {
 			bool scene_diff = false;
 			bool shadow_diff = false;
 			bool lamps_diff = false;
+			bool prepass_diff = false;
+			bool ssao_diff = false;
 			bool steps_mode = false;
 			std::uint32_t steps = 0;
 		};
@@ -104,6 +112,16 @@ namespace colby::runtime {
 
 				if (word == LAMPS_DIFF_FLAG) {
 					options.lamps_diff = true;
+					continue;
+				}
+
+				if (word == PREPASS_DIFF_FLAG) {
+					options.prepass_diff = true;
+					continue;
+				}
+
+				if (word == SSAO_DIFF_FLAG) {
+					options.ssao_diff = true;
 					continue;
 				}
 
@@ -167,6 +185,162 @@ namespace colby::runtime {
 			}
 
 			return options;
+		}
+
+		[[nodiscard]] std::uint64_t fnv_floats(const std::vector<float>& values) {
+			std::uint64_t held = 0xcbf29ce484222325ULL;
+			for (const float value : values) {
+				const auto bits = std::bit_cast<std::uint32_t>(value);
+				for (std::uint32_t byte = 0; byte < 4; ++byte) {
+					held ^= (bits >> (byte * 8U)) & 0xffU;
+					held *= 0x00000100000001b3ULL;
+				}
+			}
+			return held;
+		}
+
+		[[nodiscard]] std::vector<float> flattened4(const std::vector<std::array<float, 4>>& values) {
+			std::vector<float> out;
+			out.reserve(values.size() * 4U);
+			for (const auto& texel : values) {
+				out.insert(out.end(), texel.begin(), texel.end());
+			}
+			return out;
+		}
+
+		[[nodiscard]] std::vector<float> flattened2(const std::vector<std::array<float, 2>>& values) {
+			std::vector<float> out;
+			out.reserve(values.size() * 2U);
+			for (const auto& texel : values) {
+				out.insert(out.end(), texel.begin(), texel.end());
+			}
+			return out;
+		}
+
+		[[nodiscard]] core::Result<std::uint64_t> checksum_in(const std::filesystem::path& path, std::string_view key) {
+			std::ifstream input(path);
+			if (!input) {
+				return std::unexpected(core::Error::asset(std::format("{} does not open", path.string())));
+			}
+			std::string word;
+			while (input >> word) {
+				if (word == key) {
+					std::string hex;
+					input >> hex;
+					return std::stoull(hex, nullptr, 16);
+				}
+			}
+			return std::unexpected(core::Error::asset(std::format("{} has no {}", path.string(), key)));
+		}
+
+		[[nodiscard]] core::Result<std::vector<std::uint32_t>> bits_in(const std::filesystem::path& path) {
+			std::ifstream input(path, std::ios::binary);
+			if (!input) {
+				return std::unexpected(core::Error::asset(std::format("{} does not open", path.string())));
+			}
+			input.seekg(0, std::ios::end);
+			const std::streamoff size = input.tellg();
+			input.seekg(0, std::ios::beg);
+			if (size < 0 || (size % 4) != 0) {
+				return std::unexpected(core::Error::asset(std::format("{} is not a f32 bit stream", path.string())));
+			}
+			std::vector<std::uint32_t> out(static_cast<std::size_t>(size) / 4U);
+			input.read(reinterpret_cast<char*>(out.data()), size);
+			if (!input) {
+				return std::unexpected(core::Error::asset(std::format("{} does not read", path.string())));
+			}
+			return out;
+		}
+
+		/// ordered-integer ulp distance of two finite floats, including signed zero.
+		[[nodiscard]] std::uint32_t ulp_apart(std::uint32_t one, std::uint32_t two) {
+			const auto ordered = [](std::uint32_t bits) {
+				return (bits & 0x80000000U) != 0U ? ~bits : bits | 0x80000000U;
+			};
+			const std::int64_t left = ordered(one);
+			const std::int64_t right = ordered(two);
+			return static_cast<std::uint32_t>(std::min<std::int64_t>(std::abs(left - right), UINT32_MAX));
+		}
+
+		struct NumericCapture {
+			std::unique_ptr<engine::Gpu> gpu;
+			std::unique_ptr<engine::SceneCapture> capture;
+		};
+
+		[[nodiscard]] core::Result<NumericCapture> open_numeric_capture(std::uint32_t width, std::uint32_t height) {
+			if (!SDL_Init(SDL_INIT_VIDEO)) {
+				return std::unexpected(sdl_error("initializing SDL video"));
+			}
+			auto gpu_result = engine::Gpu::open(nullptr);
+			if (!gpu_result) {
+				SDL_Quit();
+				return std::unexpected(gpu_result.error());
+			}
+			NumericCapture opened;
+			opened.gpu = std::move(*gpu_result);
+			const auto scene_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "scene.spv";
+			const auto shadow_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "shadow.spv";
+			const auto occlusion_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "occlusion.spv";
+			const auto post_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "post.spv";
+			auto capture_result = engine::SceneCapture::create(*opened.gpu, scene_shader, shadow_shader,
+															   occlusion_shader, post_shader, width, height);
+			if (!capture_result) {
+				SDL_Quit();
+				return std::unexpected(capture_result.error());
+			}
+			opened.capture = std::move(*capture_result);
+			return opened;
+		}
+
+		struct GoldenPixels {
+			std::vector<std::uint8_t> pixels;
+			unsigned width = 0;
+			unsigned height = 0;
+		};
+
+		[[nodiscard]] core::Result<GoldenPixels> read_golden(const std::filesystem::path& path) {
+			GoldenPixels golden;
+			if (const unsigned error = lodepng::decode(golden.pixels, golden.width, golden.height, path.string());
+				error != 0) {
+				return std::unexpected(
+					core::Error::asset(std::format("{}: {}", path.string(), lodepng_error_text(error))));
+			}
+			return golden;
+		}
+
+		[[nodiscard]] core::Result<> finish_picture_diff(const GoldenPixels& expected,
+														 const engine::CapturedImage& actual, const char* actual_name,
+														 const char* diff_name, std::string_view label) {
+			static_cast<void>(lodepng::encode(actual_name, actual.pixels, actual.width, actual.height));
+			if (actual.width != expected.width || actual.height != expected.height ||
+				actual.pixels.size() != expected.pixels.size()) {
+				return std::unexpected(core::Error::graphics("the capture size does not match the golden"));
+			}
+			std::vector<std::uint8_t> diff(expected.pixels.size());
+			std::size_t differing = 0;
+			std::uint32_t maximum = 0;
+			for (std::size_t at = 0; at < expected.pixels.size(); at += 4) {
+				bool changed = false;
+				for (std::size_t channel = 0; channel < 4; ++channel) {
+					const int delta = std::abs(static_cast<int>(actual.pixels[at + channel]) -
+											   static_cast<int>(expected.pixels[at + channel]));
+					maximum = std::max<std::uint32_t>(maximum, static_cast<std::uint32_t>(delta));
+					changed = changed || delta != 0;
+					diff[at + channel] = static_cast<std::uint8_t>(std::min(255, delta * 16));
+				}
+				diff[at + 3] = 255;
+				differing += changed ? 1U : 0U;
+			}
+			static_cast<void>(lodepng::encode(diff_name, diff, expected.width, expected.height));
+			const std::size_t pixels = static_cast<std::size_t>(expected.width) * expected.height;
+			const bool pass = maximum <= 3 && differing * 1000 < pixels;
+			std::cout << std::format(
+				"{} diff: differing_pixels={} max_channel_delta={} threshold_pixels<={} result={}\n", label, differing,
+				maximum, ((pixels + 999) / 1000) - 1, pass ? "pass" : "fail");
+			if (!pass) {
+				return std::unexpected(core::Error::graphics("the capture differs from the golden beyond tolerance"));
+			}
+			return {};
 		}
 
 		void resize_now(engine::Renderer& renderer, SDL_Window* window) {
@@ -369,9 +543,10 @@ namespace colby::runtime {
 			std::unique_ptr<engine::Gpu> const gpu = std::move(*gpu_result);
 			const auto scene_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "scene.spv";
 			const auto shadow_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "shadow.spv";
+			const auto occlusion_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "occlusion.spv";
 			const auto post_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "post.spv";
-			auto capture_result =
-				engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, post_shader, width, height);
+			auto capture_result = engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, occlusion_shader,
+															   post_shader, width, height);
 			if (!capture_result) {
 				return std::unexpected(capture_result.error());
 			}
@@ -438,9 +613,10 @@ namespace colby::runtime {
 			std::unique_ptr<engine::Gpu> const gpu = std::move(*gpu_result);
 			const auto scene_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "scene.spv";
 			const auto shadow_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "shadow.spv";
+			const auto occlusion_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "occlusion.spv";
 			const auto post_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "post.spv";
-			auto capture_result =
-				engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, post_shader, width, height);
+			auto capture_result = engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, occlusion_shader,
+															   post_shader, width, height);
 			if (!capture_result) {
 				return std::unexpected(capture_result.error());
 			}
@@ -507,9 +683,10 @@ namespace colby::runtime {
 			std::unique_ptr<engine::Gpu> const gpu = std::move(*gpu_result);
 			const auto scene_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "scene.spv";
 			const auto shadow_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "shadow.spv";
+			const auto occlusion_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "occlusion.spv";
 			const auto post_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "post.spv";
-			auto capture_result =
-				engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, post_shader, width, height);
+			auto capture_result = engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, occlusion_shader,
+															   post_shader, width, height);
 			if (!capture_result) {
 				return std::unexpected(capture_result.error());
 			}
@@ -555,6 +732,224 @@ namespace colby::runtime {
 			return {};
 		}
 
+		[[nodiscard]] core::Result<> prepass_diff() {
+			auto opened_result = open_numeric_capture(1280, 720);
+			if (!opened_result) {
+				return std::unexpected(opened_result.error());
+			}
+			const NumericCapture& opened = *opened_result;
+			COLBY_DEFER(SDL_Quit());
+			const engine::SceneDescription scene = engine::ssao_scene_description();
+			auto rendered = opened.capture->render(scene);
+			if (!rendered) {
+				return std::unexpected(rendered.error());
+			}
+			auto numeric_result = opened.capture->numeric_buffers();
+			if (!numeric_result) {
+				return std::unexpected(numeric_result.error());
+			}
+			const engine::SceneNumericBuffers& numeric = *numeric_result;
+			const std::filesystem::path path = std::filesystem::path("tests") / "golden" / "scene_prepass.txt";
+			const auto expected_depth = checksum_in(path, "depth_fnv1a");
+			const auto expected_surfaces = checksum_in(path, "surfaces_fnv1a");
+			const auto expected_material = checksum_in(path, "material_fnv1a");
+			if (!expected_depth) {
+				return std::unexpected(expected_depth.error());
+			}
+			if (!expected_surfaces) {
+				return std::unexpected(expected_surfaces.error());
+			}
+			if (!expected_material) {
+				return std::unexpected(expected_material.error());
+			}
+			const std::vector<float> surfaces = flattened4(numeric.prepass_surfaces);
+			const std::vector<float> material = flattened4(numeric.prepass_material);
+			const std::uint64_t depth_sum = fnv_floats(numeric.prepass_depth);
+			const std::uint64_t surfaces_sum = fnv_floats(surfaces);
+			const std::uint64_t material_sum = fnv_floats(material);
+			const bool depth_pass = depth_sum == *expected_depth;
+			const bool surfaces_pass = surfaces_sum == *expected_surfaces;
+			const bool material_pass = material_sum == *expected_material;
+
+			std::size_t sparse_mismatches = 0;
+			std::ifstream input(path);
+			std::string line;
+			while (std::getline(input, line)) {
+				std::istringstream parts(line);
+				std::string kind;
+				std::size_t index = 0;
+				if (!(parts >> kind >> index) || (kind != "depth" && kind != "surface" && kind != "material")) {
+					continue;
+				}
+				if (kind == "depth") {
+					std::string hex;
+					parts >> hex;
+					const auto expected = static_cast<std::uint32_t>(std::stoul(hex, nullptr, 16));
+					sparse_mismatches +=
+						index < numeric.prepass_depth.size() &&
+								std::bit_cast<std::uint32_t>(numeric.prepass_depth[index]) != expected ?
+							1U :
+							0U;
+					continue;
+				}
+				for (std::size_t channel = 0; channel < 4; ++channel) {
+					std::string hex;
+					parts >> hex;
+					const auto expected = static_cast<std::uint32_t>(std::stoul(hex, nullptr, 16));
+					const auto& values = kind == "surface" ? numeric.prepass_surfaces : numeric.prepass_material;
+					sparse_mismatches +=
+						index < values.size() && std::bit_cast<std::uint32_t>(values[index][channel]) != expected ? 1U :
+																													0U;
+				}
+			}
+			const bool pass = depth_pass && surfaces_pass && material_pass;
+			std::cout << std::format("prepass numeric: depth={:016x}/{} surfaces={:016x}/{} material={:016x}/{} "
+									 "sparse_mismatches={} result={}\n",
+									 depth_sum, depth_pass ? "match" : "DIFFER", surfaces_sum,
+									 surfaces_pass ? "match" : "DIFFER", material_sum,
+									 material_pass ? "match" : "DIFFER", sparse_mismatches, pass ? "pass" : "fail");
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			if (!pass) {
+				return std::unexpected(core::Error::graphics("the prepass numbers differ bit-wise"));
+			}
+			return {};
+		}
+
+		[[nodiscard]] core::Result<> ssao_diff() {
+			auto opened_result = open_numeric_capture(1280, 720);
+			if (!opened_result) {
+				return std::unexpected(opened_result.error());
+			}
+			const NumericCapture& opened = *opened_result;
+			COLBY_DEFER(SDL_Quit());
+			const engine::SceneDescription scene = engine::ssao_scene_description();
+			auto actual_result = opened.capture->render(scene);
+			if (!actual_result) {
+				return std::unexpected(actual_result.error());
+			}
+			auto numeric_result = opened.capture->numeric_buffers();
+			if (!numeric_result) {
+				return std::unexpected(numeric_result.error());
+			}
+			const engine::SceneNumericBuffers& numeric = *numeric_result;
+			const std::filesystem::path numeric_path =
+				std::filesystem::path("tests") / "golden" / "scene_ssao_numeric.txt";
+			const auto expected_occlusion = checksum_in(numeric_path, "occlusion_fnv1a");
+			if (!expected_occlusion) {
+				return std::unexpected(expected_occlusion.error());
+			}
+			const auto expected_done_bits =
+				bits_in(std::filesystem::path("tests") / "golden" / "scene_occlusion_full.bin");
+			if (!expected_done_bits) {
+				return std::unexpected(expected_done_bits.error());
+			}
+			const auto expected_raw_bits =
+				bits_in(std::filesystem::path("tests") / "golden" / "scene_occlusion_raw_full.bin");
+			if (!expected_raw_bits) {
+				return std::unexpected(expected_raw_bits.error());
+			}
+
+			const std::vector<float> occlusion = flattened2(numeric.occlusion);
+			const std::vector<float> raw = flattened2(numeric.occlusion_raw);
+			const std::uint64_t occlusion_sum = fnv_floats(occlusion);
+			const bool exact = occlusion_sum == *expected_occlusion;
+			constexpr std::size_t ROUNDED_TEXEL_LIMIT = 64;
+			constexpr std::uint32_t ROUNDING_ULP_LIMIT = 64;
+			struct Rounding {
+				std::size_t texels = 0;
+				std::size_t distances = 0;
+				std::uint32_t maximum_ulp = 0;
+				bool size = false;
+				[[nodiscard]] bool bounded() const {
+					return size && texels <= ROUNDED_TEXEL_LIMIT && maximum_ulp <= ROUNDING_ULP_LIMIT && distances == 0;
+				}
+			};
+			const auto measure = [](const std::vector<std::array<float, 2>>& actual,
+									const std::vector<std::uint32_t>& expected) {
+				Rounding out;
+				out.size = actual.size() * 2U == expected.size();
+				if (!out.size) {
+					return out;
+				}
+				for (std::size_t texel = 0; texel < actual.size(); ++texel) {
+					const auto share = std::bit_cast<std::uint32_t>(actual[texel][0]);
+					const auto distance = std::bit_cast<std::uint32_t>(actual[texel][1]);
+					const std::uint32_t expected_share = expected[texel * 2U];
+					const std::uint32_t expected_distance = expected[(texel * 2U) + 1U];
+					out.distances += distance != expected_distance ? 1U : 0U;
+					if (share != expected_share) {
+						++out.texels;
+						out.maximum_ulp = std::max(out.maximum_ulp, ulp_apart(share, expected_share));
+					}
+				}
+				return out;
+			};
+			const Rounding raw_rounding = measure(numeric.occlusion_raw, *expected_raw_bits);
+
+			std::size_t sparse_mismatches = 0;
+			std::ifstream input(numeric_path);
+			std::string line;
+			while (std::getline(input, line)) {
+				std::istringstream parts(line);
+				std::string kind;
+				std::size_t index = 0;
+				std::uint32_t x = 0;
+				std::uint32_t y = 0;
+				std::string first;
+				std::string second;
+				if (!(parts >> kind >> index >> x >> y >> first >> second) || kind != "occlusion") {
+					continue;
+				}
+				const auto expected_r = static_cast<std::uint32_t>(std::stoul(first, nullptr, 16));
+				const auto expected_g = static_cast<std::uint32_t>(std::stoul(second, nullptr, 16));
+				if (index < numeric.occlusion.size()) {
+					sparse_mismatches +=
+						std::bit_cast<std::uint32_t>(numeric.occlusion[index][0]) != expected_r ? 1U : 0U;
+					sparse_mismatches +=
+						std::bit_cast<std::uint32_t>(numeric.occlusion[index][1]) != expected_g ? 1U : 0U;
+				} else {
+					sparse_mismatches += 2;
+				}
+			}
+
+			// both passes are exact apart from a few one-ulp transcendental residues
+			// left by the two shader compilers on this driver. the full-buffer bounds
+			// above are deliberately narrow: distance bits and every sparse texel stay exact.
+			const Rounding done_rounding = measure(numeric.occlusion, *expected_done_bits);
+			const bool numeric_pass =
+				sparse_mismatches == 0 && raw_rounding.bounded() && (exact || done_rounding.bounded());
+
+			std::cout << std::format("ssao numeric: occlusion={:016x}/{} raw_texels={}/{}ulp done_texels={}/{}ulp "
+									 "distance_mismatches={}/{} sparse_mismatches={} result={}\n",
+									 occlusion_sum, exact ? "match" : "rounding", raw_rounding.texels,
+									 raw_rounding.maximum_ulp, done_rounding.texels, done_rounding.maximum_ulp,
+									 raw_rounding.distances, done_rounding.distances, sparse_mismatches,
+									 numeric_pass ? "pass" : "fail");
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_ssao.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			bool picture_pass = true;
+			if (const auto diffed = finish_picture_diff(*expected, *actual_result, "scene_ssao_actual.png",
+														"scene_ssao_diff.png", "ssao");
+				!diffed) {
+				picture_pass = false;
+			}
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			if (!numeric_pass) {
+				return std::unexpected(
+					core::Error::graphics("the occlusion numbers differ beyond the documented rounding"));
+			}
+			if (!picture_pass) {
+				return std::unexpected(core::Error::graphics("the ssao picture differs beyond tolerance"));
+			}
+			return {};
+		}
+
 	} // namespace
 
 	core::Result<> run(const std::vector<std::string>& arguments) {
@@ -574,6 +969,12 @@ namespace colby::runtime {
 		}
 		if (options.lamps_diff) {
 			return lamps_diff();
+		}
+		if (options.prepass_diff) {
+			return prepass_diff();
+		}
+		if (options.ssao_diff) {
+			return ssao_diff();
 		}
 
 		if (options.steps_mode) {

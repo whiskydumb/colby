@@ -258,7 +258,6 @@ impl Depth {
 /// @param texture - what to copy, one sample a pixel
 /// @param aspect - the depth of a depth texture, or all of a color one
 /// @param stride - how many bytes one texel of it is
-#[cfg(test)]
 pub(crate) fn copied_out(
 	device: &Device,
 	queue: &wgpu::Queue,
@@ -320,7 +319,6 @@ pub(crate) fn copied_out(
 
 /// Four bytes at a time as the little-endian floats they are. A tail shorter
 /// than four is not a float and is left off.
-#[cfg(test)]
 pub(crate) fn floats(bytes: &[u8]) -> Option<Vec<f32>> {
 	bytes
 		.chunks_exact(4)

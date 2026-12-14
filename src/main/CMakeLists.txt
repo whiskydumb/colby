@@ -16,6 +16,8 @@ add_test(NAME colby_mesh_diff COMMAND colby --mesh-diff)
 add_test(NAME colby_scene_diff COMMAND colby --scene-diff)
 add_test(NAME colby_shadow_diff COMMAND colby --shadow-diff)
 add_test(NAME colby_lamps_diff COMMAND colby --lamps-diff)
+add_test(NAME colby_prepass_diff COMMAND colby --prepass-diff)
+add_test(NAME colby_ssao_diff COMMAND colby --ssao-diff)
 add_test(NAME colby_steps_digest COMMAND colby --steps 120)
 
 set_tests_properties(
@@ -25,6 +27,8 @@ set_tests_properties(
 	colby_scene_diff
 	colby_shadow_diff
 	colby_lamps_diff
+	colby_prepass_diff
+	colby_ssao_diff
 	colby_steps_digest
 	PROPERTIES
 		TIMEOUT 30
@@ -35,3 +39,5 @@ set_tests_properties(colby_mesh_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURC
 set_tests_properties(colby_scene_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 set_tests_properties(colby_shadow_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 set_tests_properties(colby_lamps_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(colby_prepass_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(colby_ssao_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

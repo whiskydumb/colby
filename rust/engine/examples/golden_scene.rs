@@ -15,7 +15,7 @@
 //! Run it twice and the files are byte-identical: every scene is drawn by its
 //! own cold capture, so one frame is the whole story.
 
-use std::{path::Path, process::ExitCode};
+use std::{fmt::Write as _, path::Path, process::ExitCode};
 
 use colby_core::{
 	abi::{
@@ -289,6 +289,7 @@ fn golden_world() -> (World, Vec<MaterialId>) {
 	world
 		.cvars
 		.var("r.reflections", Value::Float(1.0), "");
+	world.cvars.var("r.cover", Value::Bool(true), "");
 	for (name, value) in [
 		("r.shadows", "false"),
 		("r.msaa", "1"),
@@ -555,6 +556,239 @@ fn write_numbers(world: &World, ids: &[MaterialId]) -> Result<(), String> {
 		.map_err(|error| format!("the numbers write themselves: {error}"))
 }
 
+/// The shared construction with the prepass and sky-visibility estimate on.
+///
+/// The cover test is explicitly off: the split into things drawn before and
+/// after it is outside this slice, and leaving it on would make the numeric
+/// pass depend on a second pipeline the port does not have.
+fn ssao_world() -> World {
+	let (mut world, _) = golden_world();
+	assert!(world.cvars.set("r.occlusion", "1"), "r.occlusion takes one");
+	assert!(world.cvars.set("r.cover", "false"), "r.cover takes false");
+	world
+}
+
+/// The 64-bit FNV-1a of one float stream's little-endian bit patterns.
+fn checksum<'a>(values: impl Iterator<Item = &'a f32>) -> u64 {
+	values.fold(0xcbf2_9ce4_8422_2325_u64, |held, value| {
+		value
+			.to_bits()
+			.to_le_bytes()
+			.iter()
+			.fold(held, |sum, byte| (sum ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3))
+	})
+}
+
+/// A deterministic sparse lattice across one buffer, for pinpointing where a
+/// checksum mismatch begins without writing megabytes of numbers.
+fn sample_positions(width: u32, height: u32) -> Vec<(u32, u32)> {
+	(0..41)
+		.map(|index| ((index * 97) % width, (index * 53) % height))
+		.collect()
+}
+
+/// The prepass numbers of one cold ssao capture, in a text format the C++
+/// harness can compare bit for bit.
+fn write_prepass_numbers(
+	width: u32,
+	height: u32,
+	depth: &[f32],
+	surfaces: &[[f32; 4]],
+	material: &[[f32; 4]],
+) -> Result<(), String> {
+	let mut text = format!(
+		"scene_prepass_numeric version 1
+size {width} {height}
+depth_fnv1a {:016x}
+surfaces_fnv1a {:016x}
+material_fnv1a {:016x}
+",
+		checksum(depth.iter()),
+		checksum(surfaces.iter().flatten()),
+		checksum(material.iter().flatten()),
+	);
+
+	for (x, y) in sample_positions(width, height) {
+		let index = usize::try_from(y * width + x)
+			.map_err(|_| "the sample index is too wide".to_owned())?;
+		writeln!(
+			text,
+			"sample {x} {y}"
+		)
+		.expect("a string writes itself");
+		writeln!(
+			text,
+			"depth {index} {:08x}",
+			depth[index].to_bits()
+		)
+		.expect("a string writes itself");
+		writeln!(
+			text,
+			"surface {index} {:08x} {:08x} {:08x} {:08x}",
+			surfaces[index][0].to_bits(),
+			surfaces[index][1].to_bits(),
+			surfaces[index][2].to_bits(),
+			surfaces[index][3].to_bits(),
+		)
+		.expect("a string writes itself");
+		writeln!(
+			text,
+			"material {index} {:08x} {:08x} {:08x} {:08x}",
+			material[index][0].to_bits(),
+			material[index][1].to_bits(),
+			material[index][2].to_bits(),
+			material[index][3].to_bits(),
+		)
+		.expect("a string writes itself");
+	}
+
+	std::fs::write(format!("{GOLDEN_DIR}/scene_prepass.txt"), text)
+		.map_err(|error| format!("the prepass numbers write themselves: {error}"))
+}
+
+/// The sky-visibility numbers of the same capture.
+fn write_occlusion_numbers(width: u32, height: u32, values: &[[f32; 2]]) -> Result<(), String> {
+	let mut text = format!(
+		"scene_occlusion_numeric version 1
+size {width} {height}
+occlusion_fnv1a {:016x}
+",
+		checksum(values.iter().flatten()),
+	);
+
+	for (x, y) in sample_positions(width, height) {
+		let index = usize::try_from(y * width + x)
+			.map_err(|_| "the sample index is too wide".to_owned())?;
+		writeln!(
+			text,
+			"occlusion {index} {x} {y} {:08x} {:08x}",
+			values[index][0].to_bits(),
+			values[index][1].to_bits(),
+		)
+		.expect("a string writes itself");
+	}
+
+	std::fs::write(format!("{GOLDEN_DIR}/scene_ssao_numeric.txt"), text)
+		.map_err(|error| format!("the occlusion numbers write themselves: {error}"))
+}
+
+/// The configuration of the ssao golden, beside its picture.
+fn write_ssao_numbers(world: &World) -> Result<(), String> {
+	let wide = f32::from(u16::try_from(SIZE.0).unwrap_or(u16::MAX));
+	let high = f32::from(u16::try_from(SIZE.1).unwrap_or(u16::MAX));
+	let text = format!(
+		"size {} {}
+occlusion true strength 1 radius 0.5 cover false
+shadows false msaa 1 reflections 0
+camera {:?} target {:?} fov_y {}
+light {:?} ambient {:?} clear {:?}
+view_projection {:08x?}
+",
+		SIZE.0,
+		SIZE.1,
+		world.camera.position,
+		world.camera.target,
+		world.camera.fov_y,
+		world.light,
+		world.ambient,
+		world.clear,
+		world
+			.render_camera()
+			.view_projection(wide / high)
+			.to_cols_array()
+			.map(f32::to_bits),
+	);
+	std::fs::write(format!("{GOLDEN_DIR}/scene_ssao.txt"), text)
+		.map_err(|error| format!("the ssao numbers write themselves: {error}"))
+}
+
+/// One exact bit stream, for a debugging comparison too large for the text
+/// goldens. Not written by the ordinary harness modes.
+fn write_bits(path: &str, values: &[f32]) -> Result<(), String> {
+	let mut bytes = Vec::with_capacity(size_of_val(values));
+	for value in values {
+		bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+	}
+	std::fs::write(format!("{GOLDEN_DIR}/{path}"), bytes)
+		.map_err(|error| format!("the full numbers write themselves: {error}"))
+}
+
+/// The ssao golden, cold, with the pass-before and estimate buffers written
+/// beside it as checksums and sparse exact bit patterns.
+fn write_ssao(gpu: &Gpu) -> Result<(), String> {
+	let mut world = ssao_world();
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the ssao capture does not open: {error}"))?;
+	let image = capture
+		.shoot(&mut world)
+		.map_err(|error| format!("the ssao picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_ssao.png")))
+		.map_err(|error| format!("the ssao picture is not written: {error}"))?;
+	write_ssao_numbers(&world)?;
+
+	let scene = capture.scene_mut();
+	let depth = scene
+		.prepass_depth_values()
+		.ok_or_else(|| "the prepass depth does not come back".to_owned())?;
+	let surfaces = scene
+		.surface_values()
+		.ok_or_else(|| "the prepass surfaces do not come back".to_owned())?;
+	let material = scene
+		.material_values()
+		.ok_or_else(|| "the prepass material does not come back".to_owned())?;
+	let occlusion = scene
+		.occlusion_values()
+		.ok_or_else(|| "the occlusion values do not come back".to_owned())?;
+	let occlusion_raw = scene
+		.occlusion_raw_values()
+		.ok_or_else(|| "the raw occlusion values do not come back".to_owned())?;
+	write_prepass_numbers(SIZE.0, SIZE.1, &depth, &surfaces, &material)?;
+	let half_width = SIZE.0.div_ceil(2).max(1);
+	let half_height = SIZE.1.div_ceil(2).max(1);
+	write_occlusion_numbers(half_width, half_height, &occlusion)?;
+	if std::env::args().any(|argument| argument == "--full") {
+		write_bits("scene_prepass_depth_full.bin", &depth)?;
+		write_bits(
+			"scene_prepass_surfaces_full.bin",
+			&surfaces
+				.iter()
+				.flatten()
+				.copied()
+				.collect::<Vec<_>>(),
+		)?;
+		write_bits(
+			"scene_prepass_material_full.bin",
+			&material
+				.iter()
+				.flatten()
+				.copied()
+				.collect::<Vec<_>>(),
+		)?;
+		write_bits(
+			"scene_occlusion_full.bin",
+			&occlusion
+				.iter()
+				.flatten()
+				.copied()
+				.collect::<Vec<_>>(),
+		)?;
+		write_bits(
+			"scene_occlusion_raw_full.bin",
+			&occlusion_raw
+				.iter()
+				.flatten()
+				.copied()
+				.collect::<Vec<_>>(),
+		)?;
+	}
+	println!(
+		"wrote {GOLDEN_DIR}/scene_ssao.png/txt, scene_prepass.txt and scene_ssao_numeric.txt"
+	);
+
+	Ok(())
+}
+
 /// The graphics adapter the goldens are drawn on, Vulkan before anything else.
 fn open_gpu() -> Result<Gpu, String> {
 	match Gpu::open(Backends::VULKAN, None) {
@@ -630,6 +864,9 @@ fn write_lamps(gpu: &Gpu) -> Result<(), String> {
 
 fn run() -> Result<(), String> {
 	let gpu = open_gpu()?;
+	if std::env::args().any(|argument| argument == "--ssao") {
+		return write_ssao(&gpu);
+	}
 	write_pbr(&gpu)?;
 	write_shadows(&gpu)?;
 	write_lamps(&gpu)?;

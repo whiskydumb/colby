@@ -813,3 +813,35 @@ float4 fragment_masked(VertexOutput input) : SV_Target {
 
 	return float4(shade(input, sampled, lit, found_at(input.clip_position.xy)), 1.0);
 }
+
+// what the pass before the scene writes for one pixel, into its two targets.
+struct Prepared {
+	[[vk::location(0)]] float4 surface : SV_Target0;
+	[[vk::location(1)]] float4 material : SV_Target1;
+};
+
+// a surface as the pass stores it: xyz the world normal, w the roughness the
+// lobe is evaluated at; rgb the color it is lit with, a how metal it is.
+Prepared prepared(Surface surface) {
+	Prepared output;
+	output.surface = float4(surface.normal, clamp(surface.roughness, MIN_ROUGHNESS, 1.0));
+	output.material = float4(surface.color, clamp(surface.metallic, 0.0, 1.0));
+	return output;
+}
+
+[shader("fragment")]
+Prepared fragment_prepass(VertexOutput input) {
+	float4 sampled = albedo.Sample(surface_sampler, input.uv);
+
+	return prepared(surface_at(input, sampled));
+}
+
+[shader("fragment")]
+Prepared fragment_prepass_masked(VertexOutput input) {
+	float4 sampled = albedo.Sample(surface_sampler, input.uv);
+	if (sampled.a * input.paint_alpha < MASK_CUTOFF) {
+		discard;
+	}
+
+	return prepared(surface_at(input, sampled));
+}

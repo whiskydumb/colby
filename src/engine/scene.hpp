@@ -11,6 +11,7 @@
 #include "core/error.hpp"
 #include "engine/api.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -51,6 +52,23 @@ namespace colby::engine {
 		core::Vec3 ambient{0.0F};
 		/// whether the four directional cascade maps are drawn and sampled.
 		bool shadows = false;
+		/// whether the prepass and the sky-visibility estimate run and are sampled.
+		bool occlusion = false;
+		/// how much of what the estimate finds hidden the picture takes away.
+		float occlusion_strength = 1.0F;
+	};
+
+	/// the numeric buffers the prepass and occlusion passes wrote, decoded to f32.
+	struct SceneNumericBuffers {
+		std::vector<float> prepass_depth;
+		std::vector<std::array<float, 4>> prepass_surfaces;
+		std::vector<std::array<float, 4>> prepass_material;
+		std::vector<std::array<float, 2>> occlusion;
+		std::vector<std::array<float, 2>> occlusion_raw;
+		std::uint32_t width = 0;
+		std::uint32_t height = 0;
+		std::uint32_t occlusion_width = 0;
+		std::uint32_t occlusion_height = 0;
 	};
 
 	/// a synchronous renderer of the scene's own pass.
@@ -65,7 +83,7 @@ namespace colby::engine {
 		/// @param height - the picture's height in texels
 		[[nodiscard]] static core::Result<std::unique_ptr<SceneRenderer>>
 		create(Gpu& gpu, const std::filesystem::path& shader_path, const std::filesystem::path& shadow_shader_path,
-			   std::uint32_t width, std::uint32_t height);
+			   const std::filesystem::path& occlusion_shader_path, std::uint32_t width, std::uint32_t height);
 
 		SceneRenderer(const SceneRenderer&) = delete;
 		SceneRenderer(SceneRenderer&&) = delete;
@@ -82,6 +100,12 @@ namespace colby::engine {
 		/// @param scene - the world to draw
 		/// @param post - the hdr target owner
 		[[nodiscard]] core::Result<> render(const SceneDescription& scene, PostChain& post);
+
+		/// copies the pass-before and sky-visibility numbers out of their targets.
+		///
+		/// the targets have to exist, which means the last frame has to have asked
+		/// for occlusion; the copy is synchronous like the frame itself.
+		[[nodiscard]] core::Result<SceneNumericBuffers> numeric_buffers();
 
 		struct Impl;
 

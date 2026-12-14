@@ -206,6 +206,13 @@ namespace colby::engine {
 		return scene;
 	}
 
+	SceneDescription ssao_scene_description() {
+		SceneDescription scene = golden_scene_description();
+		scene.occlusion = true;
+		scene.occlusion_strength = 1.0F;
+		return scene;
+	}
+
 	struct SceneCapture::Impl {
 		Gpu* gpu = nullptr;
 		std::uint32_t width = 0;
@@ -232,16 +239,15 @@ namespace colby::engine {
 		}
 	};
 
-	core::Result<std::unique_ptr<SceneCapture>> SceneCapture::create(Gpu& gpu,
-																	 const std::filesystem::path& scene_shader,
-																	 const std::filesystem::path& shadow_shader,
-																	 const std::filesystem::path& post_shader,
-																	 std::uint32_t width, std::uint32_t height) {
+	core::Result<std::unique_ptr<SceneCapture>>
+	SceneCapture::create(Gpu& gpu, const std::filesystem::path& scene_shader,
+						 const std::filesystem::path& shadow_shader, const std::filesystem::path& occlusion_shader,
+						 const std::filesystem::path& post_shader, std::uint32_t width, std::uint32_t height) {
 		auto impl = std::make_unique<Impl>();
 		impl->gpu = &gpu;
 		impl->width = width;
 		impl->height = height;
-		auto scene = SceneRenderer::create(gpu, scene_shader, shadow_shader, width, height);
+		auto scene = SceneRenderer::create(gpu, scene_shader, shadow_shader, occlusion_shader, width, height);
 		if (!scene) {
 			return std::unexpected(scene.error());
 		}
@@ -294,6 +300,10 @@ namespace colby::engine {
 
 	SceneCapture::SceneCapture(std::unique_ptr<Impl> impl): impl_(std::move(impl)) { }
 	SceneCapture::~SceneCapture() = default;
+
+	core::Result<SceneNumericBuffers> SceneCapture::numeric_buffers() {
+		return impl_->scene->numeric_buffers();
+	}
 
 	core::Result<CapturedImage> SceneCapture::render(const SceneDescription& scene, const PostSettings& settings,
 													 float seconds) {

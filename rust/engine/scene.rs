@@ -2018,30 +2018,32 @@ impl Scene {
 
 	/// What the pass before the scene wrote for each pixel's surface, for a
 	/// test. @ref [`Prepass::surface_values`].
-	#[cfg(test)]
-	pub(crate) fn surface_values(&self) -> Option<Vec<[f32; 4]>> {
+	pub fn surface_values(&self) -> Option<Vec<[f32; 4]>> {
 		self.prepass
 			.surface_values(&self.device, &self.queue)
 	}
 
 	/// What the pass before the scene wrote for each pixel's depth, for a test.
-	#[cfg(test)]
-	pub(crate) fn prepass_depth_values(&self) -> Option<Vec<f32>> {
+	pub fn prepass_depth_values(&self) -> Option<Vec<f32>> {
 		self.prepass
 			.depth_values(&self.device, &self.queue)
 	}
 
 	/// How much of the sky each texel of the half-sized buffer sees and how far
 	/// along the view it is, for a test. @ref [`Occlusion::values`].
-	#[cfg(test)]
-	pub(crate) fn occlusion_values(&self) -> Option<Vec<[f32; 2]>> {
+	pub fn occlusion_values(&self) -> Option<Vec<[f32; 2]>> {
 		self.occlusion.values(&self.device, &self.queue)
+	}
+
+	/// What the estimate wrote before its averaging pass, for the same harness.
+	pub fn occlusion_raw_values(&self) -> Option<Vec<[f32; 2]>> {
+		self.occlusion
+			.raw_values(&self.device, &self.queue)
 	}
 
 	/// What the pass before the scene wrote for each pixel's material, for a
 	/// test. @ref [`Prepass::material_values`].
-	#[cfg(test)]
-	pub(crate) fn material_values(&self) -> Option<Vec<[f32; 4]>> {
+	pub fn material_values(&self) -> Option<Vec<[f32; 4]>> {
 		self.prepass
 			.material_values(&self.device, &self.queue)
 	}

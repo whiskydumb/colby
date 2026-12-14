@@ -56,6 +56,7 @@ add_slang_shader(colby_engine shaders/camera_cube.slang)
 add_slang_shader(colby_engine shaders/mesh_scene.slang)
 add_slang_shader(colby_engine shaders/post.slang)
 add_slang_shader(colby_engine shaders/scene.slang)
+add_slang_shader(colby_engine shaders/occlusion.slang)
 add_slang_shader(colby_engine shaders/shadow.slang)
 
 add_subdirectory(tests)

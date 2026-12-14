@@ -456,7 +456,6 @@ impl Prepass {
 	///
 	/// @param device - to build the staging buffer on
 	/// @param queue - to submit the copy on
-	#[cfg(test)]
 	pub(crate) fn material_values(
 		&self,
 		device: &Device,
@@ -469,7 +468,6 @@ impl Prepass {
 	///
 	/// @param device - to build the staging buffer on
 	/// @param queue - to submit the copy on
-	#[cfg(test)]
 	pub(crate) fn surface_values(
 		&self,
 		device: &Device,
@@ -482,7 +480,6 @@ impl Prepass {
 	///
 	/// @param device - to build the staging buffer on
 	/// @param queue - to submit the copy on
-	#[cfg(test)]
 	pub(crate) fn depth_values(&self, device: &Device, queue: &wgpu::Queue) -> Option<Vec<f32>> {
 		let texture = self.depth()?.texture();
 
@@ -654,11 +651,7 @@ fn targets(device: &Device, (width, height): (u32, u32)) -> Targets {
 /// The copy bit a test reads a target back through: a test's and only a
 /// test's, the way the depth buffer's is.
 const fn copied() -> TextureUsages {
-	if cfg!(test) {
-		TextureUsages::COPY_SRC
-	} else {
-		TextureUsages::empty()
-	}
+	TextureUsages::COPY_SRC
 }
 
 /// Four half floats a texel of a buffer this pass or a reader of it wrote, read
@@ -667,7 +660,6 @@ const fn copied() -> TextureUsages {
 /// @param device - to build the staging buffer on
 /// @param queue - to submit the copy on
 /// @param view - a view of the whole of an `Rgba16Float` texture
-#[cfg(test)]
 pub(crate) fn halves(
 	device: &Device,
 	queue: &wgpu::Queue,

@@ -898,7 +898,6 @@ fn half_from(value: f32) -> u16 {
 }
 
 /// The other way: sixteen bits back into a float.
-#[cfg(test)]
 pub(crate) fn half_into(bits: u16) -> f32 {
 	let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
 	let exponent = i32::from((bits >> 10) & 0x1F);
