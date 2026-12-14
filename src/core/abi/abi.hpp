@@ -23,6 +23,7 @@
 #include "core/abi/pose.hpp"
 #include "core/abi/record.hpp"
 #include "core/abi/registry.hpp"
+#include "core/abi/skeleton.hpp"
 #include "core/abi/strew.hpp"
 #include "core/abi/terrain.hpp"
 #include "core/abi/texture.hpp"

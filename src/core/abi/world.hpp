@@ -14,6 +14,8 @@
 #include "core/abi/mesh.hpp"
 #include "core/abi/net.hpp"
 #include "core/abi/physics.hpp"
+#include "core/abi/pose.hpp"
+#include "core/abi/skeleton.hpp"
 #include "core/api.hpp"
 #include "core/time.hpp"
 
@@ -45,8 +47,12 @@ namespace colby::core::abi {
 		std::uint32_t owed_steps = 0;
 		Entities entities;
 		Joints joints;
+		/// every skeleton pose in the world.
+		Poses poses;
 		Bodies bodies;
 		Meshes meshes;
+		/// every skeleton the renderer can move a mesh by.
+		Skeletons skeletons;
 		debug::Debug debug;
 		cvar::Cvars cvars;
 
@@ -84,6 +90,10 @@ namespace colby::core::abi {
 		[[nodiscard]] std::optional<Transform> render_transform(EntityId id) const {
 			return entities.blended(id, interpolation_);
 		}
+
+		/// the skinning matrices one pose should be drawn with, appended to a buffer.
+		[[nodiscard]] COLBY_CORE_API std::size_t render_skinning(PoseId pose, const Skeletons& skeletons,
+																 std::vector<Mat4>& out) const;
 
 		/// hands the world the queries a solver can answer. the host calls this
 		/// once at startup; the pointers inside are the host's.

@@ -34,7 +34,9 @@ add_library(
 		abi/mesh_file.cpp
 		abi/names.cpp
 		abi/physics.cpp
+		abi/pose.cpp
 		abi/record.cpp
+		abi/skeleton.cpp
 		abi/texture.cpp
 		abi/world.cpp
 		error.cpp

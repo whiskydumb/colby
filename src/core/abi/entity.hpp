@@ -16,6 +16,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -41,7 +42,64 @@ namespace colby::core::abi {
 			return Quat(held.w / length, held.x / length, held.y / length, held.z / length);
 		}
 
-		/// spherical interpolation following glam's shortest-path behavior.
+		/// glam's sse2 scalar-angle round, used by its sine approximation.
+		[[nodiscard]] inline float glam_round(float value) {
+			const float sign = std::signbit(value) ? -0.0F : 0.0F;
+			const float magic =
+				std::bit_cast<float>(std::bit_cast<std::uint32_t>(8388608.0F) | std::bit_cast<std::uint32_t>(sign));
+			float rounded = value + magic;
+			rounded = rounded - magic;
+			return std::abs(value) <= 8388608.0F ? rounded : value;
+		}
+
+		/// glam's sse2 sine approximation, lane for lane and without fma.
+		[[nodiscard]] inline float glam_sin_approx(float angle) {
+			constexpr float PI = 3.1415927F;
+			constexpr float TWO_PI = 6.2831855F;
+			constexpr float HALF_PI = 1.5707964F;
+			float turned = angle * 0.15915494F;
+			turned = glam_round(turned);
+			float x = angle - TWO_PI * turned;
+
+			const float sign = std::bit_cast<float>(std::bit_cast<std::uint32_t>(x) & 0x80000000U);
+			const float toward =
+				std::bit_cast<float>(std::bit_cast<std::uint32_t>(PI) | std::bit_cast<std::uint32_t>(sign));
+			const float absolute = std::abs(x);
+			const float reflected = toward - x;
+			x = absolute <= HALF_PI ? x : reflected;
+			const float square = x * x;
+
+			float result = -2.3889859e-8F;
+			result = result * square + 2.7525562e-6F;
+			result = result * square + -0.00019840874F;
+			result = result * square + 0.0083333310F;
+			result = result * square + -0.16666667F;
+			result = result * square + 1.0F;
+			return result * x;
+		}
+
+		/// glam's scalar acos approximation, used by quaternion slerp.
+		[[nodiscard]] inline float glam_acos_approx(float value) {
+			const bool nonnegative = value >= 0.0F;
+			const float x = std::abs(value);
+			float omx = 1.0F - x;
+			if (omx < 0.0F) {
+				omx = 0.0F;
+			}
+			const float root = std::sqrt(omx);
+			float result = -0.0012624911F;
+			result = result * x + 0.00667009F;
+			result = result * x - 0.017088126F;
+			result = result * x + 0.03089188F;
+			result = result * x - 0.050174303F;
+			result = result * x + 0.08897899F;
+			result = result * x - 0.2145988F;
+			result = result * x + 1.5707963F;
+			result *= root;
+			return nonnegative ? result : 3.1415927F - result;
+		}
+
+		/// spherical interpolation following glam's sse2 implementation exactly.
 		[[nodiscard]] inline Quat quat_slerp(Quat from, Quat end, float share) {
 			float dot = quat_dot(from, end);
 			if (dot < 0.0F) {
@@ -51,18 +109,18 @@ namespace colby::core::abi {
 
 			constexpr float DOT_THRESHOLD = 1.0F - FLT_EPSILON;
 			if (dot > DOT_THRESHOLD) {
-				return quat_normalized(Quat(from.w + (end.w - from.w) * share, from.x + (end.x - from.x) * share,
-											from.y + (end.y - from.y) * share, from.z + (end.z - from.z) * share));
+				return quat_normalized(
+					Quat(from.w * (1.0F - share) + end.w * share, from.x * (1.0F - share) + end.x * share,
+						 from.y * (1.0F - share) + end.y * share, from.z * (1.0F - share) + end.z * share));
 			}
 
-			dot = std::clamp(dot, -1.0F, 1.0F);
-			const float theta = std::acos(dot) * share;
-			const Quat relative = quat_normalized(
-				Quat(end.w - from.w * dot, end.x - from.x * dot, end.y - from.y * dot, end.z - from.z * dot));
-			const float sine = std::sin(theta);
-			const float cosine = std::cos(theta);
-			return Quat(from.w * cosine + relative.w * sine, from.x * cosine + relative.x * sine,
-						from.y * cosine + relative.y * sine, from.z * cosine + relative.z * sine);
+			const float theta = glam_acos_approx(dot);
+			const float scale1 = glam_sin_approx(theta * (1.0F - share));
+			const float scale2 = glam_sin_approx(theta * share);
+			const float theta_sine = glam_sin_approx(theta);
+			return Quat(
+				(from.w * scale1 + end.w * scale2) / theta_sine, (from.x * scale1 + end.x * scale2) / theta_sine,
+				(from.y * scale1 + end.y * scale2) / theta_sine, (from.z * scale1 + end.z * scale2) / theta_sine);
 		}
 
 	} // namespace detail

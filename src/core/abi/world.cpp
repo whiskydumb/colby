@@ -13,12 +13,14 @@ namespace colby::core::abi {
 
 	void World::advance() {
 		entities.advance();
+		poses.advance();
 		camera_previous_ = camera;
 		camera_snap_ = false;
 	}
 
 	void World::settle() {
 		entities.settle();
+		poses.settle();
 
 		// guarded, unlike advance: settling every step unconditionally would
 		// leave camera_previous equal to camera at every render, which is the
@@ -27,6 +29,14 @@ namespace colby::core::abi {
 			camera_previous_ = camera;
 			camera_snap_ = false;
 		}
+	}
+
+	std::size_t World::render_skinning(PoseId pose, const Skeletons& skeletons, std::vector<Mat4>& out) const {
+		const Pose* held = poses.get(pose);
+		if (held == nullptr) {
+			return 0;
+		}
+		return poses.skinning(pose, skeletons.bones(held->skeleton), interpolation(), out);
 	}
 
 	void World::install_physics(Physics physics) {

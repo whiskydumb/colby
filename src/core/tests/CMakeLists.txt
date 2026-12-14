@@ -11,6 +11,7 @@ colby_add_doctest(
 	mesh_tests.cpp
 	mesh_file_tests.cpp
 	physics_tests.cpp
+	pose_tests.cpp
 	texture_tests.cpp
 	defer_tests.cpp
 	error_tests.cpp
@@ -18,6 +19,7 @@ colby_add_doctest(
 	log_tests.cpp
 	path_tests.cpp
 	random_tests.cpp
+	skeleton_tests.cpp
 	time_tests.cpp
 )
 
