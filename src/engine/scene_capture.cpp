@@ -213,6 +213,45 @@ namespace colby::engine {
 		return scene;
 	}
 
+	SceneDescription ssr_scene_description() {
+		SceneDescription scene;
+		scene.reflections = true;
+		scene.reflection_strength = 1.0F;
+		scene.camera.position = Vec3(0.0F, 1.2F, 4.0F);
+		scene.camera.target = Vec3(0.0F, 0.8F, -3.0F);
+		scene.camera.up = Vec3(0.0F, 1.0F, 0.0F);
+		scene.light = Vec3(0.0F, 1.0F, 0.0F);
+		scene.ambient = Vec3(0.8F);
+		scene.clear = Vec3(0.0F);
+
+		Material mirror = Material::DEFAULT;
+		mirror.metallic = 1.0F;
+		mirror.roughness = 0.045F;
+		const auto mirror_id = scene.materials.insert("test/mirror_floor", mirror);
+		Material rough = Material::DEFAULT;
+		rough.roughness = 0.9F;
+		const auto rough_id = scene.materials.insert("test/rough_floor", rough);
+		Material wall = Material::DEFAULT;
+		wall.roughness = 0.8F;
+		const auto wall_id = scene.materials.insert("test/wall", wall);
+		const std::array parts{
+			std::tuple{mirror_id, Vec3(-10.0F, -0.5F, 0.0F), Vec3(20.0F, 1.0F, 40.0F), Vec3(0.3F)},
+			std::tuple{rough_id, Vec3(10.0F, -0.5F, 0.0F), Vec3(20.0F, 1.0F, 40.0F), Vec3(0.3F)},
+			std::tuple{wall_id, Vec3(0.0F, 2.5F, -3.25F), Vec3(16.0F, 5.0F, 0.5F), Vec3(0.8F, 0.35F, 0.2F)},
+		};
+		for (const auto& [material, position, scale, tint] : parts) {
+			Transform transform = Transform::IDENTITY;
+			transform.position = position;
+			transform.scale = scale;
+			scene.entities.push_back(SceneEntity{
+				.renderable = core::abi::Renderable::of(MeshId::CUBE, material, tint),
+				.transform = transform,
+				.hidden = false,
+			});
+		}
+		return scene;
+	}
+
 	struct SceneCapture::Impl {
 		Gpu* gpu = nullptr;
 		std::uint32_t width = 0;
@@ -242,12 +281,14 @@ namespace colby::engine {
 	core::Result<std::unique_ptr<SceneCapture>>
 	SceneCapture::create(Gpu& gpu, const std::filesystem::path& scene_shader,
 						 const std::filesystem::path& shadow_shader, const std::filesystem::path& occlusion_shader,
-						 const std::filesystem::path& post_shader, std::uint32_t width, std::uint32_t height) {
+						 const std::filesystem::path& reflection_shader, const std::filesystem::path& post_shader,
+						 std::uint32_t width, std::uint32_t height) {
 		auto impl = std::make_unique<Impl>();
 		impl->gpu = &gpu;
 		impl->width = width;
 		impl->height = height;
-		auto scene = SceneRenderer::create(gpu, scene_shader, shadow_shader, occlusion_shader, width, height);
+		auto scene =
+			SceneRenderer::create(gpu, scene_shader, shadow_shader, occlusion_shader, reflection_shader, width, height);
 		if (!scene) {
 			return std::unexpected(scene.error());
 		}

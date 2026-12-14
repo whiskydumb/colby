@@ -654,11 +654,11 @@ impl Reflection {
 	#[cfg(test)]
 	pub(crate) const fn built(&self) -> bool { self.trace.is_some() }
 
-	/// What the last frame wrote, four floats a pixel, top row first. A test's.
+	/// What the last frame wrote, four floats a pixel, top row first. A
+	/// harness's.
 	///
 	/// @param device - to build the staging buffer on
 	/// @param queue - to submit the copy on
-	#[cfg(test)]
 	pub(crate) fn values(&self, device: &Device, queue: &Queue) -> Option<Vec<[f32; 4]>> {
 		crate::prepass::halves(device, queue, self.done()?)
 	}
@@ -668,7 +668,6 @@ impl Reflection {
 	///
 	/// @param device - to build the staging buffer on
 	/// @param queue - to submit the copy on
-	#[cfg(test)]
 	pub(crate) fn raw_values(&self, device: &Device, queue: &Queue) -> Option<Vec<[f32; 4]>> {
 		crate::prepass::halves(device, queue, &self.buffers.as_ref()?.raw)
 	}
@@ -839,14 +838,8 @@ fn nothing_found(device: &Device, queue: &Queue) -> TextureView {
 	texture.create_view(&TextureViewDescriptor::default())
 }
 
-/// The copy bit a test reads a buffer back through: a test's and only a test's.
-const fn copied() -> TextureUsages {
-	if cfg!(test) {
-		TextureUsages::COPY_SRC
-	} else {
-		TextureUsages::empty()
-	}
-}
+/// The copy bit a harness reads a buffer back through.
+const fn copied() -> TextureUsages { TextureUsages::COPY_SRC }
 
 /// One pass over one triangle covering its target, cleared to nothing found
 /// first, which is what a pixel no ray was followed from reads as.

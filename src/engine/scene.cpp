@@ -131,6 +131,16 @@ namespace colby::engine {
 			float size[4]{};
 		};
 		static_assert(sizeof(OcclusionTuning) == 80);
+
+		struct ReflectionTuning {
+			float view_x[4]{};
+			float view_y[4]{};
+			float view_z[4]{};
+			float lens[4]{};
+			float size[4]{};
+			float rect[4]{};
+		};
+		static_assert(sizeof(ReflectionTuning) == 96);
 		constexpr float OCCLUSION_RADIUS = 0.5F;
 
 		/// one mip chain waiting for its copy into device memory.
@@ -578,13 +588,14 @@ namespace colby::engine {
 		}
 		/// one full-screen triangle pipeline of the sky-visibility passes.
 		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>>
-		screen_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule shader, const char* fragment) {
+		screen_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule shader, const char* fragment,
+						VkFormat format = VK_FORMAT_R32G32_SFLOAT, const char* vertex = "vertex_screen") {
 			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeroed vulkan structs are required
 			std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
 			stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 			stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
 			stages[0].module = shader;
-			stages[0].pName = "vertex_screen";
+			stages[0].pName = vertex;
 			stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 			stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 			stages[1].module = shader;
@@ -622,7 +633,6 @@ namespace colby::engine {
 			dynamic_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
 			dynamic_state.dynamicStateCount = static_cast<std::uint32_t>(dynamic.size());
 			dynamic_state.pDynamicStates = dynamic.data();
-			const VkFormat format = VK_FORMAT_R32G32_SFLOAT;
 			VkPipelineRenderingCreateInfo rendering{};
 			rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
 			rendering.colorAttachmentCount = 1;
@@ -715,6 +725,33 @@ namespace colby::engine {
 		bool occlusion_bound = false;
 		std::uint32_t occlusion_width = 0;
 		std::uint32_t occlusion_height = 0;
+		detail::UniqueHandle<VkShaderModule> reflection_shader;
+		detail::UniqueHandle<VkDescriptorSetLayout> reflection_numbers_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> reflection_mirror_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> reflection_prepass_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> reflection_source_layout;
+		detail::UniqueHandle<VkPipelineLayout> reflection_trace_layout;
+		detail::UniqueHandle<VkPipelineLayout> reflection_filter_layout;
+		detail::UniqueHandle<VkPipeline> reflection_trace_pipeline;
+		detail::UniqueHandle<VkPipeline> reflection_average_pipeline;
+		detail::UniqueHandle<VkPipeline> reflection_upsample_pipeline;
+		VmaBuffer reflection_tuning;
+		VmaImage reflection_raw;
+		detail::UniqueHandle<VkImageView> reflection_raw_view;
+		VmaImage reflection_averaged;
+		detail::UniqueHandle<VkImageView> reflection_averaged_view;
+		VmaImage reflection_done;
+		detail::UniqueHandle<VkImageView> reflection_done_view;
+		VkDescriptorSet reflection_numbers_set = VK_NULL_HANDLE;
+		VkDescriptorSet reflection_mirror_set = VK_NULL_HANDLE;
+		VkDescriptorSet reflection_prepass_set = VK_NULL_HANDLE;
+		VkDescriptorSet reflection_raw_set = VK_NULL_HANDLE;
+		VkDescriptorSet reflection_averaged_set = VK_NULL_HANDLE;
+		bool reflection_created = false;
+		bool reflection_started = false;
+		bool reflection_bound = false;
+		std::uint32_t reflection_width = 0;
+		std::uint32_t reflection_height = 0;
 		SceneNumericBuffers numeric;
 		detail::UniqueHandle<VkDescriptorPool> descriptor_pool;
 		VkDescriptorSet frame_set = VK_NULL_HANDLE;
@@ -826,7 +863,8 @@ namespace colby::engine {
 
 	core::Result<std::unique_ptr<SceneRenderer>> SceneRenderer::create(
 		Gpu& gpu, const std::filesystem::path& shader_path, const std::filesystem::path& shadow_shader_path,
-		const std::filesystem::path& occlusion_shader_path, std::uint32_t width, std::uint32_t height) {
+		const std::filesystem::path& occlusion_shader_path, const std::filesystem::path& reflection_shader_path,
+		std::uint32_t width, std::uint32_t height) {
 		auto impl = std::make_unique<Impl>();
 		impl->gpu = &gpu;
 		impl->width = width;
@@ -1028,6 +1066,57 @@ namespace colby::engine {
 						 vma_detail::buffer(allocator, empty_tuning.data(), empty_tuning.size(),
 											VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "creating the occlusion tuning"));
 
+		const VkShaderStageFlags fragment_only = VK_SHADER_STAGE_FRAGMENT_BIT;
+		COLBY_SCENE_TAKE(
+			impl->reflection_numbers_layout,
+			vkutil::descriptor_layout(device, {vkutil::binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, fragment_only)},
+									  "creating the reflection numbers layout"));
+		COLBY_SCENE_TAKE(
+			impl->reflection_mirror_layout,
+			vkutil::descriptor_layout(device,
+									  {vkutil::binding(3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, fragment_only),
+									   vkutil::binding(4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only),
+									   vkutil::binding(5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only),
+									   vkutil::binding(6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only)},
+									  "creating the reflection mirror layout"));
+		COLBY_SCENE_TAKE(
+			impl->reflection_prepass_layout,
+			vkutil::descriptor_layout(device,
+									  {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only),
+									   vkutil::binding(1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only)},
+									  "creating the reflection prepass layout"));
+		COLBY_SCENE_TAKE(
+			impl->reflection_source_layout,
+			vkutil::descriptor_layout(device, {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only)},
+									  "creating the reflection source layout"));
+		COLBY_SCENE_TAKE(impl->reflection_trace_layout,
+						 occlusion_layout({impl->frame_layout.get(), impl->reflection_mirror_layout.get(),
+										   impl->maps->sample_layout()},
+										  "creating the reflection trace layout"));
+		COLBY_SCENE_TAKE(impl->reflection_filter_layout,
+						 occlusion_layout({impl->reflection_numbers_layout.get(), impl->reflection_prepass_layout.get(),
+										   impl->reflection_source_layout.get()},
+										  "creating the reflection filter layout"));
+		auto reflection_loaded = shader::create_shader_module(device, reflection_shader_path);
+		if (!reflection_loaded) {
+			return std::unexpected(reflection_loaded.error());
+		}
+		impl->reflection_shader =
+			vkutil::device_handle<VkShaderModule, vkDestroyShaderModule>(device, *reflection_loaded);
+		COLBY_SCENE_TAKE(impl->reflection_trace_pipeline,
+						 screen_pipeline(device, impl->reflection_trace_layout.get(), *loaded, "fragment_reflections",
+										 VK_FORMAT_R16G16B16A16_SFLOAT, "vertex_sky"));
+		COLBY_SCENE_TAKE(impl->reflection_average_pipeline,
+						 screen_pipeline(device, impl->reflection_filter_layout.get(), *reflection_loaded,
+										 "fragment_average", VK_FORMAT_R16G16B16A16_SFLOAT));
+		COLBY_SCENE_TAKE(impl->reflection_upsample_pipeline,
+						 screen_pipeline(device, impl->reflection_filter_layout.get(), *reflection_loaded,
+										 "fragment_upsample", VK_FORMAT_R16G16B16A16_SFLOAT));
+		const std::array<std::uint8_t, 96> empty_reflection_tuning{};
+		COLBY_SCENE_TAKE(impl->reflection_tuning,
+						 vma_detail::buffer(allocator, empty_reflection_tuning.data(), empty_reflection_tuning.size(),
+											VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "creating the reflection tuning"));
+
 		const std::array pool_sizes{
 			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 128},
 			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 8},
@@ -1050,6 +1139,7 @@ namespace colby::engine {
 			impl->frame_layout.get(),
 			impl->joints_layout.get(),
 			impl->occlusion_numbers_layout.get(),
+			impl->reflection_numbers_layout.get(),
 		};
 		auto sets = vkutil::descriptor_sets(device, impl->descriptor_pool.get(), set_layouts,
 											"allocating the scene frame sets");
@@ -1059,6 +1149,7 @@ namespace colby::engine {
 		impl->frame_set = (*sets)[0];
 		impl->joints_set = (*sets)[1];
 		impl->occlusion_numbers_set = (*sets)[2];
+		impl->reflection_numbers_set = (*sets)[3];
 		vkutil::write_buffer_descriptor(device, impl->frame_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 										impl->globals_buffer.get(), sizeof(Globals));
 		vkutil::write_image_descriptor(device, impl->frame_set, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -1091,6 +1182,8 @@ namespace colby::engine {
 										impl->joints_buffer.get(), 64);
 		vkutil::write_buffer_descriptor(device, impl->occlusion_numbers_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 										impl->occlusion_tuning.get(), 80);
+		vkutil::write_buffer_descriptor(device, impl->reflection_numbers_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+										impl->reflection_tuning.get(), 96);
 		// NOLINTNEXTLINE(clang-analyzer-core.StackAddressEscape)
 		return std::unique_ptr<SceneRenderer>(new SceneRenderer(std::move(impl)));
 	}
@@ -1599,7 +1692,17 @@ namespace colby::engine {
 			shadow_instances = std::move(*created);
 		}
 
-		const bool preparing = scene.occlusion && scene.occlusion_strength > 0.0F;
+		const auto held_strength = [](float asked) {
+			if (std::isnan(asked)) {
+				return 1.0F;
+			}
+			return std::clamp(asked, 0.0F, 1.0F);
+		};
+		const float occlusion_strength = held_strength(scene.occlusion_strength);
+		const float reflection_strength = held_strength(scene.reflection_strength);
+		const bool occluding = scene.occlusion && occlusion_strength > 0.0F;
+		const bool reflecting = scene.reflections && reflection_strength > 0.0F;
+		const bool preparing = occluding || reflecting;
 		if (preparing && !impl.prepass_created) {
 			const VkImageUsageFlags color_usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
 												  static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
@@ -1630,7 +1733,7 @@ namespace colby::engine {
 			impl.prepass_started = false;
 		}
 
-		if (preparing && !impl.occlusion_created) {
+		if (occluding && !impl.occlusion_created) {
 			impl.occlusion_width = (impl.width + 1U) / 2U;
 			impl.occlusion_height = (impl.height + 1U) / 2U;
 			const VkImageUsageFlags usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
@@ -1666,12 +1769,117 @@ namespace colby::engine {
 			impl.occlusion_created = true;
 			impl.occlusion_started = false;
 		}
-		if (preparing) {
-			float strength = scene.occlusion_strength;
-			if (std::isnan(strength)) {
-				strength = 1.0F;
+		if (reflecting && !impl.reflection_created) {
+			impl.reflection_width = (impl.width + 1U) / 2U;
+			impl.reflection_height = (impl.height + 1U) / 2U;
+			const VkImageUsageFlags usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+											static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
+											static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+			COLBY_SCENE_TAKE(impl.reflection_raw,
+							 vma_detail::image(allocator, impl.reflection_width, impl.reflection_height,
+											   VK_FORMAT_R16G16B16A16_SFLOAT, usage, "creating the raw reflection"));
+			COLBY_SCENE_TAKE(impl.reflection_raw_view,
+							 vma_detail::view(device, impl.reflection_raw.get(), VK_FORMAT_R16G16B16A16_SFLOAT,
+											  VK_IMAGE_ASPECT_COLOR_BIT));
+			COLBY_SCENE_TAKE(impl.reflection_averaged,
+							 vma_detail::image(allocator, impl.reflection_width, impl.reflection_height,
+											   VK_FORMAT_R16G16B16A16_SFLOAT, usage,
+											   "creating the averaged reflection"));
+			COLBY_SCENE_TAKE(impl.reflection_averaged_view,
+							 vma_detail::view(device, impl.reflection_averaged.get(), VK_FORMAT_R16G16B16A16_SFLOAT,
+											  VK_IMAGE_ASPECT_COLOR_BIT));
+			COLBY_SCENE_TAKE(impl.reflection_done,
+							 vma_detail::image(allocator, impl.width, impl.height, VK_FORMAT_R16G16B16A16_SFLOAT, usage,
+											   "creating the reflection"));
+			COLBY_SCENE_TAKE(impl.reflection_done_view,
+							 vma_detail::view(device, impl.reflection_done.get(), VK_FORMAT_R16G16B16A16_SFLOAT,
+											  VK_IMAGE_ASPECT_COLOR_BIT));
+			auto reflection_sets = vkutil::descriptor_sets(device, impl.descriptor_pool.get(),
+														   {
+															   impl.reflection_mirror_layout.get(),
+															   impl.reflection_prepass_layout.get(),
+															   impl.reflection_source_layout.get(),
+															   impl.reflection_source_layout.get(),
+														   },
+														   "allocating the reflection sets");
+			if (!reflection_sets) {
+				return std::unexpected(reflection_sets.error());
 			}
-			strength = std::clamp(strength, 0.0F, 1.0F);
+			impl.reflection_mirror_set = (*reflection_sets)[0];
+			impl.reflection_prepass_set = (*reflection_sets)[1];
+			impl.reflection_raw_set = (*reflection_sets)[2];
+			impl.reflection_averaged_set = (*reflection_sets)[3];
+			vkutil::write_buffer_descriptor(device, impl.reflection_mirror_set, 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+											impl.reflection_tuning.get(), sizeof(ReflectionTuning));
+			vkutil::write_image_descriptor(device, impl.reflection_mirror_set, 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.prepass_depth_view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, impl.reflection_mirror_set, 5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.prepass_surfaces_view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, impl.reflection_mirror_set, 6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.prepass_material_view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, impl.reflection_prepass_set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.prepass_depth_view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, impl.reflection_prepass_set, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.prepass_surfaces_view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, impl.reflection_raw_set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.reflection_raw_view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, impl.reflection_averaged_set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.reflection_averaged_view.get(), VK_NULL_HANDLE);
+			impl.reflection_created = true;
+			impl.reflection_started = false;
+		}
+
+		if (reflecting) {
+			const Mat4 view_matrix = scene.camera.view();
+			const Mat4 projection_matrix = scene.camera.projection(aspect);
+			ReflectionTuning tuning;
+			const Vec4 view_x = row_of(view_matrix, 0);
+			const Vec4 view_y = row_of(view_matrix, 1);
+			const Vec4 view_z = row_of(view_matrix, 2);
+			tuning.view_x[0] = view_x.x;
+			tuning.view_x[1] = view_x.y;
+			tuning.view_x[2] = view_x.z;
+			tuning.view_x[3] = view_x.w;
+			tuning.view_y[0] = view_y.x;
+			tuning.view_y[1] = view_y.y;
+			tuning.view_y[2] = view_y.z;
+			tuning.view_y[3] = view_y.w;
+			tuning.view_z[0] = view_z.x;
+			tuning.view_z[1] = view_z.y;
+			tuning.view_z[2] = view_z.z;
+			tuning.view_z[3] = view_z.w;
+			tuning.lens[0] = projection_matrix[0][0];
+			tuning.lens[1] = projection_matrix[1][1];
+			tuning.lens[2] = projection_matrix[2][2];
+			tuning.lens[3] = projection_matrix[3][2];
+			tuning.size[0] = static_cast<float>(impl.width);
+			tuning.size[1] = static_cast<float>(impl.height);
+			tuning.size[2] = 0.0F;
+			tuning.size[3] = reflection_strength;
+			tuning.rect[0] = 0.0F;
+			tuning.rect[1] = 0.0F;
+			tuning.rect[2] = static_cast<float>(impl.width);
+			tuning.rect[3] = static_cast<float>(impl.height);
+			void* tuning_mapped = nullptr;
+			if (const VkResult result = vmaMapMemory(allocator, impl.reflection_tuning.allocation(), &tuning_mapped);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("mapping the reflection tuning", result));
+			}
+			std::memcpy(tuning_mapped, &tuning, sizeof(tuning));
+			vmaUnmapMemory(allocator, impl.reflection_tuning.allocation());
+			if (!impl.reflection_bound) {
+				vkutil::write_image_descriptor(device, impl.frame_set, 9, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+											   impl.reflection_done_view.get(), VK_NULL_HANDLE);
+				impl.reflection_bound = true;
+			}
+		} else if (impl.reflection_bound) {
+			vkutil::write_image_descriptor(device, impl.frame_set, 9, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.reflections.view.get(), VK_NULL_HANDLE);
+			impl.reflection_bound = false;
+		}
+
+		if (occluding) {
+			const float strength = occlusion_strength;
 			const Mat4 view_matrix = scene.camera.view();
 			const Mat4 projection_matrix = scene.camera.projection(aspect);
 			OcclusionTuning tuning;
@@ -1977,7 +2185,7 @@ namespace colby::engine {
 			impl.prepass_started = true;
 		}
 
-		if (preparing) {
+		if (occluding) {
 			const VkImageLayout before =
 				impl.occlusion_started ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
 			const VkPipelineStageFlags2 before_stage =
@@ -2029,6 +2237,74 @@ namespace colby::engine {
 			color_pass(impl.occlusion_done.get(), impl.occlusion_done_view.get(), impl.occlusion_blur_pipeline.get(),
 					   impl.occlusion_blur_layout.get(), true);
 			impl.occlusion_started = true;
+		}
+
+		if (reflecting) {
+			impl.maps->record_sample_transition(impl.command);
+			const VkImageLayout before =
+				impl.reflection_started ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+			const VkPipelineStageFlags2 before_stage =
+				impl.reflection_started ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+			const VkAccessFlags2 before_access = impl.reflection_started ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0;
+			const auto reflection_pass = [&](VkImage image, VkImageView view, std::uint32_t pass_width,
+											 std::uint32_t pass_height, VkPipeline pipeline, VkPipelineLayout layout,
+											 int source_kind) {
+				vkutil::image_barrier(impl.command, image, VK_IMAGE_ASPECT_COLOR_BIT, before,
+									  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, before_stage, before_access,
+									  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+									  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+				VkRenderingAttachmentInfo target{};
+				target.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+				target.imageView = view;
+				target.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+				target.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+				target.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+				VkRenderingInfo pass{};
+				pass.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+				pass.renderArea = {
+					.offset = {.x = 0, .y = 0},
+					.extent = {.width = pass_width, .height = pass_height},
+				};
+				pass.layerCount = 1;
+				pass.colorAttachmentCount = 1;
+				pass.pColorAttachments = &target;
+				vkCmdBeginRendering(impl.command, &pass);
+				vkutil::full_viewport(impl.command, pass_width, pass_height);
+				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+				if (source_kind == 0) {
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+											&impl.frame_set, 0, nullptr);
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1,
+											&impl.reflection_mirror_set, 0, nullptr);
+					VkDescriptorSet shadow_set = impl.maps->sample_set();
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1, &shadow_set, 0,
+											nullptr);
+				} else {
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+											&impl.reflection_numbers_set, 0, nullptr);
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1,
+											&impl.reflection_prepass_set, 0, nullptr);
+					VkDescriptorSet source = source_kind == 1 ? impl.reflection_raw_set : impl.reflection_averaged_set;
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1, &source, 0,
+											nullptr);
+				}
+				vkCmdDraw(impl.command, 3, 1, 0, 0);
+				vkCmdEndRendering(impl.command);
+				vkutil::image_barrier(
+					impl.command, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+					VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+					VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			};
+			reflection_pass(impl.reflection_raw.get(), impl.reflection_raw_view.get(), impl.reflection_width,
+							impl.reflection_height, impl.reflection_trace_pipeline.get(),
+							impl.reflection_trace_layout.get(), 0);
+			reflection_pass(impl.reflection_averaged.get(), impl.reflection_averaged_view.get(), impl.reflection_width,
+							impl.reflection_height, impl.reflection_average_pipeline.get(),
+							impl.reflection_filter_layout.get(), 1);
+			reflection_pass(impl.reflection_done.get(), impl.reflection_done_view.get(), impl.width, impl.height,
+							impl.reflection_upsample_pipeline.get(), impl.reflection_filter_layout.get(), 2);
+			impl.reflection_started = true;
 		}
 
 		impl.maps->record_sample_transition(impl.command);
@@ -2197,6 +2473,38 @@ namespace colby::engine {
 					out.occlusion_raw[index][channel] =
 						std::bit_cast<float>(little_u32(raw_bytes->data() + (index * 8U) + (channel * 4U)));
 				}
+			}
+		}
+		if (impl.reflection_started) {
+			const auto copy_rgba16 = [&](VkImage image, std::uint32_t image_width, std::uint32_t image_height,
+										 std::vector<std::array<float, 4>>& out_values,
+										 const char* action) -> core::Result<> {
+				const std::size_t count = static_cast<std::size_t>(image_width) * image_height;
+				auto bytes =
+					copied_image(impl, image, VK_IMAGE_ASPECT_COLOR_BIT, image_width, image_height, count * 8U, action);
+				if (!bytes) {
+					return std::unexpected(bytes.error());
+				}
+				out_values.resize(count);
+				for (std::size_t index = 0; index < count; ++index) {
+					for (std::size_t channel = 0; channel < 4; ++channel) {
+						out_values[index][channel] =
+							half_into(little_u16(bytes->data() + (index * 8U) + (channel * 2U)));
+					}
+				}
+				return {};
+			};
+			out.reflection_width = impl.reflection_width;
+			out.reflection_height = impl.reflection_height;
+			if (auto copied = copy_rgba16(impl.reflection_done.get(), impl.width, impl.height, out.reflection,
+										  "copying the reflection values");
+				!copied) {
+				return std::unexpected(copied.error());
+			}
+			if (auto copied = copy_rgba16(impl.reflection_raw.get(), impl.reflection_width, impl.reflection_height,
+										  out.reflection_raw, "copying the raw reflection values");
+				!copied) {
+				return std::unexpected(copied.error());
 			}
 		}
 		return out;

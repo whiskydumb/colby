@@ -77,84 +77,57 @@ fn cutout_texture() -> TextureData {
 /// The materials the scene is built of, in the order they are inserted.
 fn materials() -> Vec<(&'static str, Material)> {
 	vec![
-		(
-			"floor",
-			Material {
-				base_color: Vec3::new(0.16, 0.17, 0.20),
-				roughness: 0.9,
-				..Material::DEFAULT
-			},
-		),
-		(
-			"smooth_red",
-			Material {
-				base_color: Vec3::new(0.8, 0.15, 0.1),
-				roughness: 0.1,
-				..Material::DEFAULT
-			},
-		),
-		(
-			"mid_green",
-			Material {
-				base_color: Vec3::new(0.15, 0.6, 0.2),
-				roughness: 0.5,
-				..Material::DEFAULT
-			},
-		),
-		(
-			"rough_blue",
-			Material {
-				base_color: Vec3::new(0.2, 0.3, 0.8),
-				roughness: 0.9,
-				..Material::DEFAULT
-			},
-		),
-		(
-			"gold",
-			Material {
-				base_color: Vec3::new(0.9, 0.7, 0.25),
-				metallic: 1.0,
-				roughness: 0.15,
-				..Material::DEFAULT
-			},
-		),
-		(
-			"steel",
-			Material {
-				base_color: Vec3::new(0.75, 0.78, 0.82),
-				metallic: 1.0,
-				roughness: 0.5,
-				..Material::DEFAULT
-			},
-		),
-		(
-			"checker",
-			Material {
-				roughness: 0.5,
-				// tiled twice across a face, so the uv scale is exercised too
-				uv_scale: colby_core::glam::Vec2::splat(2.0),
-				// the picture itself is filled in once the texture is registered
-				..Material::DEFAULT
-			},
-		),
-		(
-			"cutout",
-			Material {
-				roughness: 0.6,
-				blend: Blend::Mask,
-				..Material::DEFAULT
-			},
-		),
-		(
-			"emissive",
-			Material {
-				base_color: Vec3::new(0.05, 0.05, 0.06),
-				roughness: 0.8,
-				emissive: Vec3::new(1.0, 0.6, 0.2),
-				emissive_strength: 3.0,
-				..Material::DEFAULT
-			},
-		),
+		("floor", Material {
+			base_color: Vec3::new(0.16, 0.17, 0.20),
+			roughness: 0.9,
+			..Material::DEFAULT
+		}),
+		("smooth_red", Material {
+			base_color: Vec3::new(0.8, 0.15, 0.1),
+			roughness: 0.1,
+			..Material::DEFAULT
+		}),
+		("mid_green", Material {
+			base_color: Vec3::new(0.15, 0.6, 0.2),
+			roughness: 0.5,
+			..Material::DEFAULT
+		}),
+		("rough_blue", Material {
+			base_color: Vec3::new(0.2, 0.3, 0.8),
+			roughness: 0.9,
+			..Material::DEFAULT
+		}),
+		("gold", Material {
+			base_color: Vec3::new(0.9, 0.7, 0.25),
+			metallic: 1.0,
+			roughness: 0.15,
+			..Material::DEFAULT
+		}),
+		("steel", Material {
+			base_color: Vec3::new(0.75, 0.78, 0.82),
+			metallic: 1.0,
+			roughness: 0.5,
+			..Material::DEFAULT
+		}),
+		("checker", Material {
+			roughness: 0.5,
+			// tiled twice across a face, so the uv scale is exercised too
+			uv_scale: colby_core::glam::Vec2::splat(2.0),
+			// the picture itself is filled in once the texture is registered
+			..Material::DEFAULT
+		}),
+		("cutout", Material {
+			roughness: 0.6,
+			blend: Blend::Mask,
+			..Material::DEFAULT
+		}),
+		("emissive", Material {
+			base_color: Vec3::new(0.05, 0.05, 0.06),
+			roughness: 0.8,
+			emissive: Vec3::new(1.0, 0.6, 0.2),
+			emissive_strength: 3.0,
+			..Material::DEFAULT
+		}),
 	]
 }
 
@@ -406,13 +379,10 @@ fn lamp_world() -> World {
 		rotation: Quat::IDENTITY,
 		scale: Vec3::ONE,
 	});
-	world.entities.set_light(
-		fill,
-		Light {
-			shadow: false,
-			..Light::point(Vec3::new(0.42, 0.58, 1.0), 2.5, 4.0)
-		},
-	);
+	world.entities.set_light(fill, Light {
+		shadow: false,
+		..Light::point(Vec3::new(0.42, 0.58, 1.0), 2.5, 4.0)
+	});
 
 	world
 }
@@ -424,7 +394,8 @@ fn write_lamp_numbers(world: &World) -> Result<(), String> {
 shadows true cascade_count 4 resolution 1024 distance 50 local_lamps 16 lamp_count 3
 camera {:?} target {:?} fov_y {}
 light {:?} ambient {:?} clear {:?}
-lamp 0 kind spot position {:?} rotation {:?} color {:?} intensity {} range {} inner {} outer {} shadow true
+lamp 0 kind spot position {:?} rotation {:?} color {:?} intensity {} range {} inner {} outer {} \
+		 shadow true
 lamp 1 kind point position {:?} rotation {:?} color {:?} intensity {} range {} shadow true
 lamp 2 kind point position {:?} rotation {:?} color {:?} intensity {} range {} shadow false
 view_projection {:08x?}
@@ -536,7 +507,8 @@ fn write_numbers(world: &World, ids: &[MaterialId]) -> Result<(), String> {
 
 	for (index, place) in layout().iter().enumerate() {
 		push(format!(
-			"entity {index} mesh {:?} material {:?} position {:?} scale {} rotation {:?} tint {:?}",
+			"entity {index} mesh {:?} material {:?} position {:?} scale {} rotation {:?} tint \
+			 {:?}",
 			place.mesh,
 			ids[place.material],
 			place.position,
@@ -556,6 +528,86 @@ fn write_numbers(world: &World, ids: &[MaterialId]) -> Result<(), String> {
 		.map_err(|error| format!("the numbers write themselves: {error}"))
 }
 
+/// The shared construction with screen-space reflections on and a polished
+/// metal plate over the middle of the floor.
+///
+/// The plate is thin rather than a second floor: its top is exactly where the
+/// floor's face is, so every object of the base scene stands on it without
+/// intersection. It reflects visible geometry at steep and grazing angles,
+/// while the rough floor around its rim and the rough blue cube remain
+/// negative controls. Occlusion stays off so the numeric buffer isolates the
+/// reflection arithmetic; the prepass still runs because the reflections read
+/// it.
+fn ssr_world() -> World {
+	let mut world = World::new();
+	world
+		.cvars
+		.var("r.shadows", Value::Bool(true), "");
+	world.cvars.var("r.msaa", Value::Float(4.0), "");
+	world
+		.cvars
+		.var("r.occlusion", Value::Float(1.0), "");
+	world
+		.cvars
+		.var("r.reflections", Value::Float(1.0), "");
+	world.cvars.var("r.cover", Value::Bool(true), "");
+	for (name, value) in [
+		("r.shadows", "false"),
+		("r.msaa", "1"),
+		("r.occlusion", "0"),
+		("r.reflections", "1"),
+		("r.cover", "false"),
+	] {
+		assert!(world.cvars.set(name, value), "`{name}` takes `{value}`");
+	}
+
+	world.camera.position = Vec3::new(0.0, 1.2, 4.0);
+	world.camera.target = Vec3::new(0.0, 0.8, -3.0);
+	world.light = Vec3::Y;
+	world.ambient = Vec3::splat(0.8);
+	world.clear = Vec3::ZERO;
+
+	let mirror = world
+		.materials
+		.insert("test/mirror_floor", Material {
+			metallic: 1.0,
+			roughness: 0.045,
+			..Material::DEFAULT
+		});
+	let rough = world
+		.materials
+		.insert("test/rough_floor", Material { roughness: 0.9, ..Material::DEFAULT });
+	let wall = world
+		.materials
+		.insert("test/wall", Material { roughness: 0.8, ..Material::DEFAULT });
+	for (material, position, scale, tint) in [
+		(
+			mirror,
+			Vec3::new(-10.0, -0.5, 0.0),
+			Vec3::new(20.0, 1.0, 40.0),
+			Vec3::splat(0.3),
+		),
+		(rough, Vec3::new(10.0, -0.5, 0.0), Vec3::new(20.0, 1.0, 40.0), Vec3::splat(0.3)),
+		(
+			wall,
+			Vec3::new(0.0, 2.5, -3.25),
+			Vec3::new(16.0, 5.0, 0.5),
+			Vec3::new(0.8, 0.35, 0.2),
+		),
+	] {
+		let entity = world.entities.spawn_at(Transform {
+			position,
+			rotation: Quat::IDENTITY,
+			scale,
+		});
+		world
+			.entities
+			.set_renderable(entity, Renderable::of(MeshId::CUBE, material, tint));
+	}
+
+	world
+}
+
 /// The shared construction with the prepass and sky-visibility estimate on.
 ///
 /// The cover test is explicitly off: the split into things drawn before and
@@ -570,12 +622,12 @@ fn ssao_world() -> World {
 
 /// The 64-bit FNV-1a of one float stream's little-endian bit patterns.
 fn checksum<'a>(values: impl Iterator<Item = &'a f32>) -> u64 {
-	values.fold(0xcbf2_9ce4_8422_2325_u64, |held, value| {
+	values.fold(0xCBF2_9CE4_8422_2325_u64, |held, value| {
 		value
 			.to_bits()
 			.to_le_bytes()
 			.iter()
-			.fold(held, |sum, byte| (sum ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3))
+			.fold(held, |sum, byte| (sum ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01B3))
 	})
 }
 
@@ -611,17 +663,9 @@ material_fnv1a {:016x}
 	for (x, y) in sample_positions(width, height) {
 		let index = usize::try_from(y * width + x)
 			.map_err(|_| "the sample index is too wide".to_owned())?;
-		writeln!(
-			text,
-			"sample {x} {y}"
-		)
-		.expect("a string writes itself");
-		writeln!(
-			text,
-			"depth {index} {:08x}",
-			depth[index].to_bits()
-		)
-		.expect("a string writes itself");
+		writeln!(text, "sample {x} {y}").expect("a string writes itself");
+		writeln!(text, "depth {index} {:08x}", depth[index].to_bits())
+			.expect("a string writes itself");
 		writeln!(
 			text,
 			"surface {index} {:08x} {:08x} {:08x} {:08x}",
@@ -713,6 +757,129 @@ fn write_bits(path: &str, values: &[f32]) -> Result<(), String> {
 		.map_err(|error| format!("the full numbers write themselves: {error}"))
 }
 
+/// The reflection numbers of one cold ssr capture.
+fn write_reflection_numbers(
+	width: u32,
+	height: u32,
+	values: &[[f32; 4]],
+	raw: &[[f32; 4]],
+) -> Result<(), String> {
+	let half_width = width.div_ceil(2).max(1);
+	let half_height = height.div_ceil(2).max(1);
+	let mut text = format!(
+		"scene_reflection_numeric version 1
+size {width} {height}
+half {half_width} {half_height}
+reflection_fnv1a {:016x}
+reflection_raw_fnv1a {:016x}
+",
+		checksum(values.iter().flatten()),
+		checksum(raw.iter().flatten()),
+	);
+
+	for (x, y) in sample_positions(width, height) {
+		let index = usize::try_from(y * width + x)
+			.map_err(|_| "the reflection sample index is too wide".to_owned())?;
+		writeln!(
+			text,
+			"reflection {index} {x} {y} {:08x} {:08x} {:08x} {:08x}",
+			values[index][0].to_bits(),
+			values[index][1].to_bits(),
+			values[index][2].to_bits(),
+			values[index][3].to_bits(),
+		)
+		.expect("a string writes itself");
+	}
+	for (x, y) in sample_positions(half_width, half_height) {
+		let index = usize::try_from(y * half_width + x)
+			.map_err(|_| "the raw reflection sample index is too wide".to_owned())?;
+		writeln!(
+			text,
+			"raw {index} {x} {y} {:08x} {:08x} {:08x} {:08x}",
+			raw[index][0].to_bits(),
+			raw[index][1].to_bits(),
+			raw[index][2].to_bits(),
+			raw[index][3].to_bits(),
+		)
+		.expect("a string writes itself");
+	}
+
+	std::fs::write(format!("{GOLDEN_DIR}/scene_ssr_numeric.txt"), text)
+		.map_err(|error| format!("the reflection numbers write themselves: {error}"))
+}
+
+/// The configuration of the ssr golden, beside its picture.
+fn write_ssr_numbers(world: &World) -> Result<(), String> {
+	let wide = f32::from(u16::try_from(SIZE.0).unwrap_or(u16::MAX));
+	let high = f32::from(u16::try_from(SIZE.1).unwrap_or(u16::MAX));
+	let text = format!(
+		"size {} {}
+reflections true strength 1 occlusion 0 cover false room mirror_floor half rough_floor half wall \
+		 true
+shadows false msaa 1
+camera {:?} target {:?} fov_y {}
+light {:?} ambient {:?} clear {:?}
+view_projection {:08x?}
+",
+		SIZE.0,
+		SIZE.1,
+		world.camera.position,
+		world.camera.target,
+		world.camera.fov_y,
+		world.light,
+		world.ambient,
+		world.clear,
+		world
+			.render_camera()
+			.view_projection(wide / high)
+			.to_cols_array()
+			.map(f32::to_bits),
+	);
+	std::fs::write(format!("{GOLDEN_DIR}/scene_ssr.txt"), text)
+		.map_err(|error| format!("the ssr numbers write themselves: {error}"))
+}
+
+/// The ssr golden, cold, with raw and finished reflection buffers written as
+/// checksums and sparse exact bit patterns.
+fn write_ssr(gpu: &Gpu) -> Result<(), String> {
+	let mut world = ssr_world();
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the ssr capture does not open: {error}"))?;
+	let image = capture
+		.shoot(&mut world)
+		.map_err(|error| format!("the ssr picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_ssr.png")))
+		.map_err(|error| format!("the ssr picture is not written: {error}"))?;
+	write_ssr_numbers(&world)?;
+
+	let scene = capture.scene_mut();
+	let values = scene
+		.reflection_values()
+		.ok_or_else(|| "the reflection values do not come back".to_owned())?;
+	let raw = scene
+		.reflection_raw_values()
+		.ok_or_else(|| "the raw reflection values do not come back".to_owned())?;
+	write_reflection_numbers(SIZE.0, SIZE.1, &values, &raw)?;
+	if std::env::args().any(|argument| argument == "--full") {
+		write_bits(
+			"scene_reflection_full.bin",
+			&values
+				.iter()
+				.flatten()
+				.copied()
+				.collect::<Vec<_>>(),
+		)?;
+		write_bits(
+			"scene_reflection_raw_full.bin",
+			&raw.iter().flatten().copied().collect::<Vec<_>>(),
+		)?;
+	}
+	println!("wrote {GOLDEN_DIR}/scene_ssr.png/txt and scene_ssr_numeric.txt");
+
+	Ok(())
+}
+
 /// The ssao golden, cold, with the pass-before and estimate buffers written
 /// beside it as checksums and sparse exact bit patterns.
 fn write_ssao(gpu: &Gpu) -> Result<(), String> {
@@ -796,7 +963,8 @@ fn open_gpu() -> Result<Gpu, String> {
 		| Ok(None) => match Gpu::open(colby_engine::gpu::backends(None), None) {
 			| Ok(Some(gpu)) => {
 				eprintln!(
-					"warning: no Vulkan adapter; the golden is being drawn on the default backend"
+					"warning: no Vulkan adapter; the golden is being drawn on the default \
+					 backend"
 				);
 				Ok(gpu)
 			},
@@ -866,6 +1034,9 @@ fn run() -> Result<(), String> {
 	let gpu = open_gpu()?;
 	if std::env::args().any(|argument| argument == "--ssao") {
 		return write_ssao(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--ssr") {
+		return write_ssr(&gpu);
 	}
 	write_pbr(&gpu)?;
 	write_shadows(&gpu)?;

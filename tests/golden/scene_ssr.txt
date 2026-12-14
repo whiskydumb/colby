@@ -1,0 +1,6 @@
+size 1280 720
+reflections true strength 1 occlusion 0 cover false room mirror_floor half rough_floor half wall true
+shadows false msaa 1
+camera Vec3(0.0, 1.2, 4.0) target Vec3(0.0, 0.8, -3.0) fov_y 1
+light Vec3(0.0, 1.0, 0.0) ambient Vec3(0.8, 0.8, 0.8) clear Vec3(0.0, 0.0, 0.0)
+view_projection [3f83cb8b, 00000000, 00000000, 00000000, 00000000, 3fe9ebba, bd69cafb, bd69ad0d, 00000000, bdd5ded8, bf7fb600, bf7f9544, 00000000, bfe33cc4, 407db0fe, 4081fb75]

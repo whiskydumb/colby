@@ -1,8 +1,8 @@
 // the step-7a mesh/pbr pass: a transliteration of rust/engine/shader.wgsl's
 // in-scope slice - the static vertex stage and the opaque and masked fragment
-// entry points, with everything they call. shadows, the share of the sky,
-// reflections, decals, skinning, baked and probed light and the sky itself are
-// bound but inert in this slice: the uniforms say so and the arithmetic folds
+// entry points, with everything they call. decals, skinning, baked and probed
+// light and the sky itself are bound but inert in this slice: the uniforms say
+// so and the arithmetic folds
 // to the same lines the rust shader folds to, transliterated expression for
 // expression so the rounding matches.
 //
@@ -288,8 +288,8 @@ float seen(VertexOutput input) {
 	return occlusion_at(input.clip_position.xy, along_view, fwidth(along_view));
 }
 
-// what a fragment's reflection found on the picture: nothing, in this slice,
-// from the one texel of nought that is bound.
+// what a fragment's reflection found on the picture, or the one texel of
+// nought bound when the reflection passes did not run.
 float4 found_at(float2 pixel) {
 	uint2 dimensions;
 	reflections.GetDimensions(dimensions.x, dimensions.y);
@@ -844,4 +844,252 @@ Prepared fragment_prepass_masked(VertexOutput input) {
 	}
 
 	return prepared(surface_at(input, sampled));
+}
+
+
+// the numbers the reflection trace reads, laid out exactly as the tuning
+// block of reflection.slang.
+struct Mirror {
+	float4 view_x;
+	float4 view_y;
+	float4 view_z;
+	float4 lens;
+	float4 size;
+	float4 rect;
+};
+
+[[vk::binding(3, 1)]]
+ConstantBuffer<Mirror> mirror;
+[[vk::binding(4, 1)]]
+Texture2D<float> prepared_depth;
+[[vk::binding(5, 1)]]
+Texture2D prepared_surfaces;
+[[vk::binding(6, 1)]]
+Texture2D prepared_material;
+
+static const float MIRROR_CUTOFF = 0.6;
+static const float MIRROR_FADE = 0.5;
+static const uint MIRROR_STEPS = 64u;
+static const uint MIRROR_HALVINGS = 5u;
+static const float MIRROR_THICKNESS = 0.05;
+static const float MIRROR_REACH = 1000.0;
+
+// which way one texel's reflection leaves, drawn from the surface's own lobe.
+float3 lobe_way(float3 normal, float3 towards_eye, float roughness, uint cell) {
+	float turn = (float(cell % 3u) + 0.5) / 3.0;
+	float band = (float(cell / 3u) + 0.5) / 3.0;
+	float a = roughness * roughness;
+	float cosine = sqrt((1.0 - band) / (1.0 + (a * a - 1.0) * band));
+	float sine = sqrt(max(1.0 - cosine * cosine, 0.0));
+	float angle = turn * 6.28318531;
+
+	float3 helper = abs(normal.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+	float3 right = normalize(cross(helper, normal));
+	float3 up = cross(normal, right);
+	float3 facet = normalize(right * (cos(angle) * sine) + up * (sin(angle) * sine) + normal * cosine);
+	float3 way = reflect(-towards_eye, facet);
+
+	if (dot(way, normal) <= 0.0) {
+		return reflect(-towards_eye, normal);
+	}
+
+	return way;
+}
+
+// where a texel is in the three by three tile, counted from the rectangle's corner.
+uint tile_at(int2 texel, float4 rect) {
+	static const uint order[9] = {0u, 5u, 7u, 6u, 1u, 3u, 4u, 8u, 2u};
+	int2 corner = int2(rect.xy) / 2;
+	uint2 at = uint2(max(texel - corner, int2(0, 0))) % uint2(3u, 3u);
+
+	return order[at.y * 3u + at.x];
+}
+
+uint tile_of(int2 texel) {
+	return tile_at(texel, mirror.rect);
+}
+
+// how far along the view a stored depth is.
+float mirror_distance(float stored) {
+	return mirror.lens.w / (stored + mirror.lens.z);
+}
+
+// a point of the view, laid out on the picture: in pixels of the target.
+float2 on_picture(float2 ndc) {
+	return mirror.rect.xy + (ndc * float2(0.5, -0.5) + 0.5) * mirror.rect.zw;
+}
+
+// where the surface at a pixel of the target is in the world.
+float3 unprojected(int2 pixel, float stored) {
+	float2 share = (float2(pixel) + 0.5 - mirror.rect.xy) / mirror.rect.zw;
+	float2 ndc = float2(share.x * 2.0 - 1.0, 1.0 - share.y * 2.0);
+	float4 point = mul(globals.inverse_view_projection, float4(ndc, stored, 1.0));
+
+	return point.xyz / point.w;
+}
+
+// how much of a segment of the picture lies inside the rectangle drawn into.
+float inside_share(float2 origin, float2 across) {
+	float2 low = mirror.rect.xy + 0.5;
+	float2 high = mirror.rect.xy + mirror.rect.zw - 0.5;
+	float share = 1.0;
+
+	if (across.x > 0.0) {
+		share = min(share, (high.x - origin.x) / across.x);
+	} else if (across.x < 0.0) {
+		share = min(share, (low.x - origin.x) / across.x);
+	}
+
+	if (across.y > 0.0) {
+		share = min(share, (high.y - origin.y) / across.y);
+	} else if (across.y < 0.0) {
+		share = min(share, (low.y - origin.y) / across.y);
+	}
+
+	return max(share, 0.0);
+}
+
+// whether a point of a ray lies behind something facing it.
+bool gone_behind(float3 origin, float3 finish, float share, float3 way) {
+	float3 at = lerp(origin, finish, share);
+	int2 place = int2(floor(on_picture(at.xy)));
+	float stored = prepared_depth.Load(int3(place, 0));
+
+	return stored < 1.0 && at.z > stored && dot(prepared_surfaces.Load(int3(place, 0)).xyz, way) < 0.0;
+}
+
+struct Found {
+	int2 place;
+	bool met;
+};
+
+// follows a ray evenly across the picture until it meets something it shows.
+Found marched(float3 here, float3 way) {
+	Found missed;
+	missed.place = int2(0, 0);
+	missed.met = false;
+	float4 start = mul(globals.view_projection, float4(here, 1.0));
+	float4 end = mul(globals.view_projection, float4(here + way * MIRROR_REACH, 1.0));
+
+	if (end.z < 0.0) {
+		end = lerp(start, end, start.z / (start.z - end.z) * 0.999);
+	}
+
+	float3 origin = start.xyz / start.w;
+	float3 finish = end.xyz / end.w;
+	float2 start_pixel = on_picture(origin.xy);
+	float2 across = on_picture(finish.xy) - start_pixel;
+	float whole = length(across);
+	float limit = inside_share(start_pixel, across);
+	float length_inside = whole * limit;
+
+	if (length_inside < 2.0) {
+		return missed;
+	}
+
+	float first = 1.5 / whole;
+	uint steps = min(MIRROR_STEPS, uint(length_inside));
+	float before = first;
+	bool was_behind = false;
+
+	for (uint step = 1u; step <= steps; step++) {
+		float share = first + (limit - first) * float(step) / float(steps);
+		bool behind = gone_behind(origin, finish, share, way);
+
+		if (behind && !was_behind) {
+			float low = before;
+			float high = share;
+
+			for (uint halving = 0u; halving < MIRROR_HALVINGS; halving++) {
+				float middle = (low + high) * 0.5;
+
+				if (gone_behind(origin, finish, middle, way)) {
+					high = middle;
+				} else {
+					low = middle;
+				}
+			}
+
+			float3 at = lerp(origin, finish, high);
+			int2 place = int2(floor(on_picture(at.xy)));
+			float stored = prepared_depth.Load(int3(place, 0));
+			float4 held = prepared_surfaces.Load(int3(place, 0));
+			float how_far = mirror_distance(stored);
+			float gap = mirror_distance(at.z) - how_far;
+
+			if (held.w > 0.0 && gap <= MIRROR_THICKNESS * how_far) {
+				Found found;
+				found.place = place;
+				found.met = true;
+				return found;
+			}
+		}
+
+		was_behind = behind;
+		before = share;
+	}
+
+	return missed;
+}
+
+struct SkyOutput {
+	float4 clip_position : SV_Position;
+	[[vk::location(0)]] float2 ndc;
+};
+
+[shader("vertex")]
+SkyOutput vertex_sky(uint index : SV_VertexID) {
+	float x = float(int(index) / 2) * 4.0 - 1.0;
+	float y = float(int(index) & 1) * 4.0 - 1.0;
+
+	SkyOutput output;
+	output.clip_position = float4(x, y, 1.0, 1.0);
+	output.ndc = float2(x, y);
+
+	return output;
+}
+
+// what one texel of the picture's reflection finds on the picture: rgb light
+// already multiplied by alpha, and alpha how much of the reflection it stands for.
+[shader("fragment")]
+float4 fragment_reflections(SkyOutput input) : SV_Target {
+	int2 texel = int2(input.clip_position.xy);
+	int2 pixel = texel * 2;
+	float stored = prepared_depth.Load(int3(pixel, 0));
+	float4 held = prepared_surfaces.Load(int3(pixel, 0));
+	float roughness = held.w;
+
+	if (stored >= 1.0 || roughness <= 0.0 || roughness >= MIRROR_CUTOFF) {
+		return float4(0.0, 0.0, 0.0, 0.0);
+	}
+
+	float3 here = unprojected(pixel, stored);
+	float3 way = lobe_way(held.xyz, normalize(globals.eye.xyz - here), roughness, tile_of(texel));
+	Found found = marched(here, way);
+
+	if (!found.met) {
+		return float4(0.0, 0.0, 0.0, 0.0);
+	}
+
+	int2 place = found.place;
+	float3 there = unprojected(place, prepared_depth.Load(int3(place, 0)));
+	float4 hit = prepared_surfaces.Load(int3(place, 0));
+	float4 made = prepared_material.Load(int3(place, 0));
+	Surface surface;
+	surface.color = made.rgb;
+	surface.metallic = made.a;
+	surface.roughness = hit.w;
+	surface.normal = hit.xyz;
+	surface.occlusion = 1.0;
+	surface.emission = float3(0.0, 0.0, 0.0);
+	int slice = cascade_of(dot(there - globals.eye.xyz, globals.forward.xyz));
+	uint2 occlusion_dimensions;
+	occlusion.GetDimensions(occlusion_dimensions.x, occlusion_dimensions.y);
+	int2 last = int2(occlusion_dimensions) - int2(1, 1);
+	float lit = occlusion.Load(int3(min(place / 2, last), 0)).r;
+	float4 unbaked = float4(0.0, 0.0, 0.0, 0.0);
+	float3 light = lit_at(surface, there, normalize(here - there), slice, lit, float4(0.0, 0.0, 0.0, 0.0), unbaked);
+	float fade = 1.0 - smoothstep(MIRROR_FADE, MIRROR_CUTOFF, roughness);
+
+	return float4(light * fade, fade) * mirror.size.w;
 }

@@ -2048,17 +2048,15 @@ impl Scene {
 			.material_values(&self.device, &self.queue)
 	}
 
-	/// What the reflections found for each pixel, for a test. @ref
+	/// What the reflections found for each pixel, for a harness. @ref
 	/// [`Reflection::values`].
-	#[cfg(test)]
-	pub(crate) fn reflection_values(&self) -> Option<Vec<[f32; 4]>> {
+	pub fn reflection_values(&self) -> Option<Vec<[f32; 4]>> {
 		self.reflection.values(&self.device, &self.queue)
 	}
 
 	/// What their first pass found for each texel of the half-sized buffer,
-	/// for a test. @ref [`Reflection::raw_values`].
-	#[cfg(test)]
-	pub(crate) fn reflection_raw_values(&self) -> Option<Vec<[f32; 4]>> {
+	/// for a harness. @ref [`Reflection::raw_values`].
+	pub fn reflection_raw_values(&self) -> Option<Vec<[f32; 4]>> {
 		self.reflection
 			.raw_values(&self.device, &self.queue)
 	}

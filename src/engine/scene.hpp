@@ -56,19 +56,27 @@ namespace colby::engine {
 		bool occlusion = false;
 		/// how much of what the estimate finds hidden the picture takes away.
 		float occlusion_strength = 1.0F;
+		/// whether the prepass and the screen-space reflections run and are sampled.
+		bool reflections = false;
+		/// how much of what the reflections find the picture takes.
+		float reflection_strength = 1.0F;
 	};
 
-	/// the numeric buffers the prepass and occlusion passes wrote, decoded to f32.
+	/// the numeric buffers the prepass, occlusion and reflection passes wrote, decoded to f32.
 	struct SceneNumericBuffers {
 		std::vector<float> prepass_depth;
 		std::vector<std::array<float, 4>> prepass_surfaces;
 		std::vector<std::array<float, 4>> prepass_material;
 		std::vector<std::array<float, 2>> occlusion;
 		std::vector<std::array<float, 2>> occlusion_raw;
+		std::vector<std::array<float, 4>> reflection;
+		std::vector<std::array<float, 4>> reflection_raw;
 		std::uint32_t width = 0;
 		std::uint32_t height = 0;
 		std::uint32_t occlusion_width = 0;
 		std::uint32_t occlusion_height = 0;
+		std::uint32_t reflection_width = 0;
+		std::uint32_t reflection_height = 0;
 	};
 
 	/// a synchronous renderer of the scene's own pass.
@@ -83,7 +91,8 @@ namespace colby::engine {
 		/// @param height - the picture's height in texels
 		[[nodiscard]] static core::Result<std::unique_ptr<SceneRenderer>>
 		create(Gpu& gpu, const std::filesystem::path& shader_path, const std::filesystem::path& shadow_shader_path,
-			   const std::filesystem::path& occlusion_shader_path, std::uint32_t width, std::uint32_t height);
+			   const std::filesystem::path& occlusion_shader_path, const std::filesystem::path& reflection_shader_path,
+			   std::uint32_t width, std::uint32_t height);
 
 		SceneRenderer(const SceneRenderer&) = delete;
 		SceneRenderer(SceneRenderer&&) = delete;
