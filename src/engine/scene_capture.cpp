@@ -1,4 +1,5 @@
 #include "engine/scene_capture.hpp"
+#include "engine/decal.hpp"
 
 #include "engine/gpu.hpp"
 #include "engine/vma_raii.hpp"
@@ -9,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <numbers>
 #include <vector>
 
 namespace colby::engine {
@@ -54,6 +56,46 @@ namespace colby::engine {
 				}
 			}
 			return held;
+		}
+
+		/// the deterministic decal texture of the golden harness, mips independently marked.
+		[[nodiscard]] TextureData decal_texture(std::uint32_t width, std::uint32_t height, bool normals) {
+			TextureData held;
+			held.width = width;
+			held.height = height;
+			held.faces = 1;
+			held.texel = normals ? Texel::Rgba8Unorm : Texel::Rgba8Srgb;
+			held.levels.clear();
+			for (std::uint32_t level = 0; level < TextureData::full_chain(width, height); ++level) {
+				const std::uint32_t across = std::max(1U, width >> level);
+				const std::uint32_t down = std::max(1U, height >> level);
+				auto& bytes = held.levels.emplace_back();
+				for (std::uint32_t y = 0; y < down; ++y) {
+					for (std::uint32_t x = 0; x < across; ++x) {
+						if (normals) {
+							bytes.insert(bytes.end(), {
+														  static_cast<std::uint8_t>(128U + ((x + (level * 3U)) % 25U)),
+														  static_cast<std::uint8_t>(128U + ((y + (level * 5U)) % 21U)),
+														  220,
+														  255,
+													  });
+						} else {
+							bytes.insert(bytes.end(),
+										 {
+											 static_cast<std::uint8_t>(((x * 5U) + (level * 17U)) % 256U),
+											 static_cast<std::uint8_t>(((y * 9U) + (level * 29U)) % 256U),
+											 static_cast<std::uint8_t>(((x * 3U) + (y * 7U) + (level * 11U)) % 256U),
+											 static_cast<std::uint8_t>((x + y) % 5U == 0U ? 160U : 255U),
+										 });
+						}
+					}
+				}
+			}
+			return held;
+		}
+
+		[[nodiscard]] Quat multiply(const Quat& one, const Quat& two) {
+			return one * two;
 		}
 
 		/// glam's `Quat::from_rotation_y`, with glm's w,x,y,z constructor order.
@@ -252,6 +294,87 @@ namespace colby::engine {
 		return scene;
 	}
 
+	SceneDescription decal_scene_description() {
+		SceneDescription scene = golden_scene_description();
+		scene.camera.position = Vec3(0.0F, 5.2F, 6.4F);
+		scene.camera.target = Vec3(0.0F, -0.35F, 0.0F);
+		scene.camera.fov_y = 0.8F;
+		scene.ambient = Vec3(0.24F);
+		scene.clear = Vec3(0.03F, 0.04F, 0.055F);
+		if (scene.entities.size() > 1) {
+			scene.entities.erase(scene.entities.begin() + 1, scene.entities.end());
+		}
+
+		Material receiver_material = Material::DEFAULT;
+		receiver_material.base_color = Vec3(0.42F, 0.46F, 0.50F);
+		receiver_material.roughness = 0.72F;
+		const auto receiver = scene.materials.insert("test/decal_receiver", receiver_material);
+		const auto add_mesh = [&](const Vec3& position, const Quat& rotation, float scale, bool takes) {
+			Transform transform = Transform::IDENTITY;
+			transform.position = position;
+			transform.rotation = rotation;
+			transform.scale = Vec3(scale);
+			scene.entities.push_back(SceneEntity{
+				.renderable = core::abi::Renderable::of(MeshId::CUBE, receiver, Vec3(1.0F)),
+				.transform = transform,
+				.hidden = false,
+				.takes_decals = takes,
+			});
+		};
+		add_mesh(Vec3(-0.75F, 0.1F, 0.15F), rotation_y(0.2F), 1.2F, true);
+		add_mesh(Vec3(2.0F, 0.0F, 0.35F), Quat(1.0F, 0.0F, 0.0F, 0.0F), 1.0F, false);
+
+		const auto color_texture = scene.textures.insert("test/decal_color", decal_texture(64, 32, false));
+		const auto normal_texture = scene.textures.insert("test/decal_normal", decal_texture(32, 32, true));
+		Material textured = Material::DEFAULT;
+		textured.albedo = color_texture;
+		textured.normal = normal_texture;
+		textured.base_color = Vec3(0.95F, 0.9F, 0.82F);
+		textured.opacity = 0.88F;
+		textured.metallic = 0.15F;
+		textured.roughness = 0.32F;
+		const auto textured_id = scene.materials.insert("test/decal_textured", textured);
+		Material red = Material::DEFAULT;
+		red.base_color = Vec3(1.0F, 0.08F, 0.04F);
+		red.opacity = 0.72F;
+		red.metallic = 0.7F;
+		red.roughness = 0.18F;
+		const auto red_id = scene.materials.insert("test/decal_red", red);
+		Material blue = Material::DEFAULT;
+		blue.base_color = Vec3(0.05F, 0.25F, 1.0F);
+		blue.opacity = 0.82F;
+		blue.roughness = 0.42F;
+		const auto blue_id = scene.materials.insert("test/decal_blue", blue);
+
+		const auto thrown = [&](const Vec3& position, const Quat& rotation, const Vec3& scale, MaterialId material,
+								const Vec3& tint, std::uint32_t order, float fade) {
+			Transform transform = Transform::IDENTITY;
+			transform.position = position;
+			transform.rotation = rotation;
+			transform.scale = scale;
+			core::abi::Renderable renderable = core::abi::Renderable::NOTHING;
+			renderable.material = material;
+			renderable.color = tint;
+			core::abi::Decal decal = core::abi::Decal::BOX;
+			decal.order = static_cast<std::int32_t>(order);
+			decal.fade = fade;
+			scene.entities.push_back(SceneEntity{
+				.renderable = renderable,
+				.transform = transform,
+				.hidden = false,
+				.decal = decal,
+			});
+		};
+		constexpr float pi = std::numbers::pi_v<float>;
+		thrown(Vec3(-0.35F, -0.48F, 0.15F), rotation_x((-pi / 2.0F) + 0.16F), Vec3(4.4F, 3.0F, 1.2F), textured_id,
+			   Vec3(1.0F, 0.92F, 0.86F), 0, 0.22F);
+		thrown(Vec3(-0.15F, -0.44F, 0.25F), rotation_x(-pi / 2.0F), Vec3(2.0F, 1.7F, 1.1F), red_id,
+			   Vec3(1.0F, 0.75F, 0.7F), 2, 0.1F);
+		thrown(Vec3(1.0F, -0.05F, 0.25F), multiply(rotation_x(-1.05F), rotation_y(-0.35F)), Vec3(2.2F, 2.0F, 1.5F),
+			   blue_id, Vec3(0.8F, 0.9F, 1.0F), 1, 0.0F);
+		return scene;
+	}
+
 	struct SceneCapture::Impl {
 		Gpu* gpu = nullptr;
 		std::uint32_t width = 0;
@@ -344,6 +467,10 @@ namespace colby::engine {
 
 	core::Result<SceneNumericBuffers> SceneCapture::numeric_buffers() {
 		return impl_->scene->numeric_buffers();
+	}
+
+	core::Result<DecalAtlasReadback> SceneCapture::decal_atlas_readback() const {
+		return impl_->scene->decal_atlas_readback();
 	}
 
 	core::Result<CapturedImage> SceneCapture::render(const SceneDescription& scene, const PostSettings& settings,

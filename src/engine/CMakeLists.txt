@@ -20,6 +20,7 @@ add_library(
 		renderer.cpp
 		mesh_capture.cpp
 		brdf.cpp
+		decal.cpp
 		post.cpp
 		scene.cpp
 		shadow.cpp

@@ -2,6 +2,7 @@
 
 #include "core/half.hpp"
 #include "engine/brdf.hpp"
+#include "engine/decal.hpp"
 #include "engine/gpu.hpp"
 #include "engine/post.hpp"
 #include "engine/shader.hpp"
@@ -147,6 +148,7 @@ namespace colby::engine {
 		struct UploadedTexture {
 			VmaImage image;
 			detail::UniqueHandle<VkImageView> view;
+			detail::UniqueHandle<VkImageView> second_view;
 			VmaBuffer staging;
 			std::vector<VkBufferImageCopy> copies;
 			std::uint32_t revision = UINT32_MAX;
@@ -397,20 +399,23 @@ namespace colby::engine {
 					   std::uint32_t layers, VkImageViewType view_type,
 					   const std::vector<std::vector<std::uint8_t>>& mip_data,
 					   const std::vector<std::pair<std::uint32_t, std::uint32_t>>& sizes, std::uint32_t texel_bytes,
-					   const char* action) {
+					   const char* action, VkImageCreateFlags flags = 0, VkFormat view_format = VK_FORMAT_UNDEFINED,
+					   VkImageUsageFlags extra_usage = 0) {
 			UploadedTexture out;
 			out.levels = levels;
 			out.layers = layers;
-			auto image = vma_detail::image(gpu.allocator(), width, height, format,
-										   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
-											   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT),
-										   action, levels, layers);
+			auto image =
+				vma_detail::image(gpu.allocator(), width, height, format,
+								  static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
+									  static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT) | extra_usage,
+								  action, levels, layers, flags);
 			if (!image) {
 				return std::unexpected(image.error());
 			}
 			out.image = std::move(*image);
-			auto view = vma_detail::view(gpu.device(), out.image.get(), format, VK_IMAGE_ASPECT_COLOR_BIT, view_type,
-										 levels, layers);
+			auto view = vma_detail::view(gpu.device(), out.image.get(),
+										 view_format == VK_FORMAT_UNDEFINED ? format : view_format,
+										 VK_IMAGE_ASPECT_COLOR_BIT, view_type, levels, layers);
 			if (!view) {
 				return std::unexpected(view.error());
 			}
@@ -463,6 +468,42 @@ namespace colby::engine {
 			return uploaded_image(gpu, std::max(1U, data.width), std::max(1U, data.height), texel_format(data.texel),
 								  levels, 1, VK_IMAGE_VIEW_TYPE_2D, data.levels, sizes,
 								  static_cast<std::uint32_t>(core::abi::texel_bytes(data.texel)), action);
+		}
+
+		/// rust's one atlas texture: unorm bytes, an srgb color view and a plain number view.
+		[[nodiscard]] Result<UploadedTexture> uploaded_decal_atlas(const Gpu& gpu, const decal::AtlasImage& atlas,
+																   const char* action) {
+			std::vector<std::pair<std::uint32_t, std::uint32_t>> sizes;
+			sizes.reserve(decal::LEVELS);
+			for (std::uint32_t level = 0; level < decal::LEVELS; ++level) {
+				sizes.emplace_back(std::max(1U, atlas.size.first >> level), std::max(1U, atlas.size.second >> level));
+			}
+			auto out = uploaded_image(gpu, atlas.size.first, atlas.size.second, VK_FORMAT_R8G8B8A8_UNORM, decal::LEVELS,
+									  1, VK_IMAGE_VIEW_TYPE_2D, atlas.levels, sizes, 4, action,
+									  VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_FORMAT_R8G8B8A8_SRGB,
+									  static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT));
+			if (!out) {
+				return std::unexpected(out.error());
+			}
+			auto numbers = vma_detail::view(gpu.device(), out->image.get(), VK_FORMAT_R8G8B8A8_UNORM,
+											VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D, decal::LEVELS, 1);
+			if (!numbers) {
+				return std::unexpected(numbers.error());
+			}
+			out->second_view = std::move(*numbers);
+			return out;
+		}
+
+		[[nodiscard]] decal::AtlasImage empty_decal_atlas() {
+			decal::AtlasImage out;
+			out.size = {decal::CELL, decal::CELL};
+			out.levels.resize(decal::LEVELS);
+			for (std::uint32_t level = 0; level < decal::LEVELS; ++level) {
+				const std::uint32_t width = std::max(1U, out.size.first >> level);
+				const std::uint32_t height = std::max(1U, out.size.second >> level);
+				out.levels[level].assign(static_cast<std::size_t>(width) * height * 4U, 0);
+			}
+			return out;
 		}
 
 		/// one flat two-dimensional stand-in texture from contiguous bytes.
@@ -673,8 +714,7 @@ namespace colby::engine {
 		std::size_t plain_vertices = 0;
 		VmaBuffer places_buffer;
 		VmaBuffer joints_buffer;
-		UploadedTexture decal_colors;
-		UploadedTexture decal_numbers;
+		UploadedTexture decal_atlas;
 		UploadedTexture environment;
 		UploadedTexture split;
 		UploadedTexture occlusion;
@@ -759,6 +799,9 @@ namespace colby::engine {
 		std::vector<GpuMesh> meshes;
 		std::vector<UploadedTexture> textures;
 		std::vector<GpuMaterial> materials;
+		std::vector<decal::Key> decal_keys;
+		std::vector<std::array<std::uint32_t, 4>> decal_spots;
+		std::pair<std::uint32_t, std::uint32_t> decal_size{decal::CELL, decal::CELL};
 
 		Impl() = default;
 		Impl(const Impl&) = delete;
@@ -850,6 +893,82 @@ namespace colby::engine {
 			return out;
 		}
 
+		/// every decal atlas mip in one synchronous copy, tight rows exactly as the cpu plan writes them.
+		[[nodiscard]] Result<DecalAtlasReadback> copied_decal_atlas(const SceneRenderer::Impl& impl) {
+			const Gpu& gpu = *impl.gpu;
+			VmaAllocator allocator = gpu.allocator();
+			DecalAtlasReadback out{.width = impl.decal_size.first, .height = impl.decal_size.second, .levels = {}};
+			std::size_t total = 0;
+			for (std::uint32_t level = 0; level < decal::LEVELS; ++level) {
+				const std::uint32_t width = std::max(1U, out.width >> level);
+				const std::uint32_t height = std::max(1U, out.height >> level);
+				const std::size_t bytes = static_cast<std::size_t>(width) * height * 4U;
+				out.levels.emplace_back(bytes);
+				total += bytes;
+			}
+			auto readback = vma_detail::buffer(allocator, nullptr, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+											   "creating the decal atlas readback");
+			if (!readback) {
+				return std::unexpected(readback.error());
+			}
+			if (const VkResult result = vkResetCommandBuffer(impl.command, 0); result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("resetting the decal atlas readback", result));
+			}
+			VkCommandBufferBeginInfo begin{};
+			begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+			begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+			if (const VkResult result = vkBeginCommandBuffer(impl.command, &begin); result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("beginning the decal atlas readback", result));
+			}
+			vkutil::image_barrier(impl.command, impl.decal_atlas.image.get(), VK_IMAGE_ASPECT_COLOR_BIT,
+								  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+								  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+								  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, decal::LEVELS, 1);
+			std::size_t offset = 0;
+			std::array<VkBufferImageCopy, decal::LEVELS> copies{};
+			for (std::uint32_t level = 0; level < decal::LEVELS; ++level) {
+				copies[level].bufferOffset = offset;
+				copies[level].imageSubresource = {
+					.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+					.mipLevel = level,
+					.baseArrayLayer = 0,
+					.layerCount = 1,
+				};
+				const std::uint32_t width = std::max(1U, out.width >> level);
+				const std::uint32_t height = std::max(1U, out.height >> level);
+				copies[level].imageExtent = {.width = width, .height = height, .depth = 1};
+				offset += out.levels[level].size();
+			}
+			vkCmdCopyImageToBuffer(impl.command, impl.decal_atlas.image.get(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+								   readback->get(), decal::LEVELS, copies.data());
+			vkutil::image_barrier(impl.command, impl.decal_atlas.image.get(), VK_IMAGE_ASPECT_COLOR_BIT,
+								  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+								  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+								  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+								  decal::LEVELS, 1);
+			if (const VkResult result = vkEndCommandBuffer(impl.command); result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("ending the decal atlas readback", result));
+			}
+			if (auto submitted =
+					vkutil::submit_and_wait(gpu.graphics_queue(), impl.command, "submitting the decal atlas readback");
+				!submitted) {
+				return std::unexpected(submitted.error());
+			}
+			vmaInvalidateAllocation(allocator, readback->allocation(), 0, VK_WHOLE_SIZE);
+			void* mapped = nullptr;
+			if (const VkResult result = vmaMapMemory(allocator, readback->allocation(), &mapped);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("mapping the decal atlas readback", result));
+			}
+			offset = 0;
+			for (auto& level : out.levels) {
+				std::memcpy(level.data(), static_cast<const std::uint8_t*>(mapped) + offset, level.size());
+				offset += level.size();
+			}
+			vmaUnmapMemory(allocator, readback->allocation());
+			return out;
+		}
+
 		[[nodiscard]] std::uint32_t little_u32(const std::uint8_t* bytes) {
 			return static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8U) |
 				   (static_cast<std::uint32_t>(bytes[2]) << 16U) | (static_cast<std::uint32_t>(bytes[3]) << 24U);
@@ -910,10 +1029,9 @@ namespace colby::engine {
 		const std::vector<std::uint8_t> zeros8(8, 0);
 		const std::vector<std::uint8_t> zeros4(4, 0);
 		const std::vector<std::uint8_t> occlusion_bytes{0x00, 0x3C, 0x00, 0x00};
-		COLBY_SCENE_TAKE(impl->decal_colors,
-						 stand_in(gpu, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, zeros4, "creating the decal color stand-in"));
-		COLBY_SCENE_TAKE(impl->decal_numbers,
-						 stand_in(gpu, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, zeros4, "creating the decal normal stand-in"));
+		const decal::AtlasImage initial_decals = empty_decal_atlas();
+		COLBY_SCENE_TAKE(impl->decal_atlas,
+						 uploaded_decal_atlas(gpu, initial_decals, "creating the empty decal atlas"));
 		COLBY_SCENE_TAKE(impl->environment,
 						 stand_in(gpu, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, std::vector<std::uint8_t>(48, 0),
 								  "creating the environment stand-in", 6, VK_IMAGE_VIEW_TYPE_CUBE));
@@ -1153,9 +1271,9 @@ namespace colby::engine {
 		vkutil::write_buffer_descriptor(device, impl->frame_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 										impl->globals_buffer.get(), sizeof(Globals));
 		vkutil::write_image_descriptor(device, impl->frame_set, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-									   impl->decal_colors.view.get(), VK_NULL_HANDLE);
+									   impl->decal_atlas.view.get(), VK_NULL_HANDLE);
 		vkutil::write_image_descriptor(device, impl->frame_set, 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-									   impl->decal_numbers.view.get(), VK_NULL_HANDLE);
+									   impl->decal_atlas.second_view.get(), VK_NULL_HANDLE);
 		vkutil::write_image_descriptor(device, impl->frame_set, 3, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
 									   impl->decal_sampler.get());
 		vkutil::write_image_descriptor(device, impl->frame_set, 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -1485,6 +1603,136 @@ namespace colby::engine {
 			globals.shadow[0] = 1.0F / static_cast<float>(shadow::RESOLUTION);
 			globals.shadow[2] = 1.0F;
 		}
+		// the decal atlas is rebuilt only when the world's picture set changes,
+		// never because the camera moved. the frame's boxes are then chosen by
+		// distance and repacked in paint order, exactly as rust's decal pass does.
+		std::vector<decal::Key> wanted;
+		for (const SceneEntity& entity : scene.entities) {
+			if (!entity.decal.paints()) {
+				continue;
+			}
+			const Material* held = scene.materials.get(entity.renderable.material);
+			const Material material = held == nullptr ? Material::DEFAULT : *held;
+			for (const std::optional<TextureId>& picture : decal::thrown(material)) {
+				if (!picture) {
+					continue;
+				}
+				if (const auto key = decal::key(scene.textures, *picture)) {
+					wanted.push_back(*key);
+				}
+			}
+		}
+		std::ranges::sort(wanted);
+		const auto [unique_first, unique_last] = std::ranges::unique(wanted);
+		wanted.erase(unique_first, unique_last);
+		if (wanted != impl.decal_keys) {
+			decal::AtlasImage atlas = empty_decal_atlas();
+			bool fits = false;
+			if (auto planned = decal::laid_out(scene.textures, wanted)) {
+				atlas = std::move(*planned);
+				fits = true;
+			}
+			auto uploaded = uploaded_decal_atlas(gpu, atlas, "uploading the decal atlas");
+			if (!uploaded) {
+				return std::unexpected(uploaded.error());
+			}
+			// write before replacing the owner: the old views stay alive until no
+			// descriptor can still name them.
+			vkutil::write_image_descriptor(device, impl.frame_set, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   uploaded->view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, impl.frame_set, 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   uploaded->second_view.get(), VK_NULL_HANDLE);
+			impl.decal_atlas = std::move(*uploaded);
+			impl.decal_keys = wanted;
+			impl.decal_spots = fits ? atlas.spots : std::vector<std::array<std::uint32_t, 4>>{};
+			impl.decal_size = atlas.size;
+		}
+
+		std::vector<decal::Chosen> painted;
+		for (std::size_t index = 0; index < scene.entities.size(); ++index) {
+			const SceneEntity& entity = scene.entities[index];
+			if (!entity.decal.paints() || entity.hidden) {
+				continue;
+			}
+			const auto reach = decal::reach(entity.transform);
+			if (!reach || !frustum_holds_ball(view, entity.transform.position, *reach)) {
+				continue;
+			}
+			const Material* held = scene.materials.get(entity.renderable.material);
+			painted.push_back(decal::Chosen{
+				.entity = index,
+				.decal = entity.decal,
+				.at = entity.transform,
+				.material = held == nullptr ? Material::DEFAULT : *held,
+				.tint = entity.renderable.color,
+				.distance = core::detail::glam_length(entity.transform.position - scene.camera.position) - *reach,
+			});
+		}
+		std::ranges::stable_sort(painted, [](const decal::Chosen& one, const decal::Chosen& two) {
+			return total_less(one.distance, two.distance);
+		});
+		const std::size_t decal_room = std::min<std::size_t>(decal::room(scene.decal_budget), decal::MAX_DECALS);
+		if (painted.size() > decal_room) {
+			painted.resize(decal_room);
+		}
+		std::ranges::stable_sort(painted, [](const decal::Chosen& one, const decal::Chosen& two) {
+			return std::pair(one.decal.order, one.entity) < std::pair(two.decal.order, two.entity);
+		});
+		const auto atlas_rect = [&](const std::optional<TextureId>& picture) -> std::optional<std::array<float, 4>> {
+			if (!picture) {
+				return decal::NO_PICTURE;
+			}
+			const auto key = decal::key(scene.textures, *picture);
+			if (!key) {
+				return std::nullopt;
+			}
+			const auto at = std::ranges::lower_bound(impl.decal_keys, *key);
+			if (at == impl.decal_keys.end() || *at != *key) {
+				return std::nullopt;
+			}
+			const std::size_t index = static_cast<std::size_t>(at - impl.decal_keys.begin());
+			if (index >= impl.decal_spots.size()) {
+				return std::nullopt;
+			}
+			return decal::inset(impl.decal_spots[index], impl.decal_size);
+		};
+		std::uint32_t decal_count = 0;
+		for (const decal::Chosen& chosen : painted) {
+			const auto thrown = chosen.pictures();
+			const auto color = atlas_rect(thrown[0]);
+			const auto normal = atlas_rect(thrown[1]);
+			if (!color || !normal || decal_count >= decal::MAX_DECALS) {
+				continue;
+			}
+			if (auto paint = decal::Paint::of(chosen, *color, *normal)) {
+				globals.decals[decal_count].rows[0][0] = paint->rows[0][0];
+				globals.decals[decal_count].rows[0][1] = paint->rows[0][1];
+				globals.decals[decal_count].rows[0][2] = paint->rows[0][2];
+				globals.decals[decal_count].rows[0][3] = paint->rows[0][3];
+				globals.decals[decal_count].rows[1][0] = paint->rows[1][0];
+				globals.decals[decal_count].rows[1][1] = paint->rows[1][1];
+				globals.decals[decal_count].rows[1][2] = paint->rows[1][2];
+				globals.decals[decal_count].rows[1][3] = paint->rows[1][3];
+				globals.decals[decal_count].rows[2][0] = paint->rows[2][0];
+				globals.decals[decal_count].rows[2][1] = paint->rows[2][1];
+				globals.decals[decal_count].rows[2][2] = paint->rows[2][2];
+				globals.decals[decal_count].rows[2][3] = paint->rows[2][3];
+				std::ranges::copy(paint->color, globals.decals[decal_count].color);
+				std::ranges::copy(paint->normal, globals.decals[decal_count].normal);
+				std::ranges::copy(paint->tint, globals.decals[decal_count].tint);
+				std::ranges::copy(paint->surface, globals.decals[decal_count].surface);
+				++decal_count;
+			}
+		}
+		// Paint::NOTHING's box is deliberately nowhere a point can be.
+		for (std::uint32_t index = decal_count; index < decal::MAX_DECALS; ++index) {
+			for (auto& row : globals.decals[index].rows) {
+				row[2] = 0.0F;
+				row[3] = 2.0F;
+			}
+		}
+		globals.counts[1] = decal_count;
+
 		globals.fog[0] = 0.55F;
 		globals.fog[1] = 0.60F;
 		globals.fog[2] = 0.68F;
@@ -1543,6 +1791,7 @@ namespace colby::engine {
 			placement.normal_scale[0] = normal.x;
 			placement.normal_scale[1] = normal.y;
 			placement.normal_scale[2] = normal.z;
+			placement.skin[2] = entity.takes_decals ? 0U : 1U;
 			staged.push_back(placement);
 			order.push_back(Ordered{
 				.pass = static_cast<std::uint8_t>(surface.blend == Blend::Alpha ? 1U : 0U),
@@ -1606,6 +1855,7 @@ namespace colby::engine {
 			placement.normal_scale[0] = normal.x;
 			placement.normal_scale[1] = normal.y;
 			placement.normal_scale[2] = normal.z;
+			placement.skin[2] = entity.takes_decals ? 0U : 1U;
 			const auto at = static_cast<std::uint32_t>(shadow_staged.size());
 			shadow_staged.push_back(placement);
 			shadow_order.push_back(Ordered{
@@ -1935,9 +2185,9 @@ namespace colby::engine {
 		}
 
 		// copies for the stand-ins and every newly uploaded picture, before the pass samples them.
-		const std::array<UploadedTexture*, 8> standins{
-			&impl.decal_colors, &impl.decal_numbers, &impl.environment, &impl.split,
-			&impl.occlusion,	&impl.reflections,	 &impl.lightmap,	&impl.probes,
+		const std::array<UploadedTexture*, 7> standins{
+			&impl.decal_atlas, &impl.environment, &impl.split,	&impl.occlusion,
+			&impl.reflections, &impl.lightmap,	  &impl.probes,
 		};
 		std::vector<UploadedTexture*> pending(standins.begin(), standins.end());
 		for (UploadedTexture& texture : impl.textures) {
@@ -2400,6 +2650,10 @@ namespace colby::engine {
 			return std::unexpected(submitted.error());
 		}
 		return {};
+	}
+
+	core::Result<DecalAtlasReadback> SceneRenderer::decal_atlas_readback() const {
+		return copied_decal_atlas(*impl_);
 	}
 
 	core::Result<SceneNumericBuffers> SceneRenderer::numeric_buffers() {

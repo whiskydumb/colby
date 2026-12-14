@@ -19,6 +19,7 @@ add_test(NAME colby_lamps_diff COMMAND colby --lamps-diff)
 add_test(NAME colby_prepass_diff COMMAND colby --prepass-diff)
 add_test(NAME colby_ssao_diff COMMAND colby --ssao-diff)
 add_test(NAME colby_ssr_diff COMMAND colby --ssr-diff)
+add_test(NAME colby_decal_diff COMMAND colby --decal-diff)
 add_test(NAME colby_steps_digest COMMAND colby --steps 120)
 
 set_tests_properties(
@@ -31,6 +32,7 @@ set_tests_properties(
 	colby_prepass_diff
 	colby_ssao_diff
 	colby_ssr_diff
+	colby_decal_diff
 	colby_steps_digest
 	PROPERTIES
 		TIMEOUT 30
@@ -44,3 +46,4 @@ set_tests_properties(colby_lamps_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOUR
 set_tests_properties(colby_prepass_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 set_tests_properties(colby_ssao_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 set_tests_properties(colby_ssr_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(colby_decal_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

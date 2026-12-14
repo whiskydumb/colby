@@ -591,8 +591,21 @@ float2 set_of(VertexOutput input, uint bit) {
 	return (finish.flags.x & bit) != 0u ? input.uv2 : input.uv;
 }
 
+// a normal map's direction, laid on a surface along a decal's own axes.
+float3 bent_normal(float3 normal, float3 right, float3 numbers) {
+	float3 flat = right - normal * dot(normal, right);
+	if (dot(flat, flat) < 1.0e-12) {
+		return normal;
+	}
+
+	float3 along_u = normalize(flat);
+	float3 along_v = -cross(normal, along_u);
+
+	return normalize(along_u * numbers.x + along_v * numbers.y + normal * numbers.z);
+}
+
 // one decal painted onto a surface, and every decal over the point. translit-
-// erated whole; in this slice the count is nought and the loop never runs.
+// erated whole; the host fills the same flat array the rust pass fills.
 Surface painted_by(Surface start, Paint decal, float3 local, float3 facing, float3 across, float3 down) {
 	Surface surface = start;
 
@@ -630,15 +643,9 @@ Surface painted_by(Surface start, Paint decal, float3 local, float3 facing, floa
 			along_y * decal.normal.zw,
 		).xyz * 2.0 - 1.0;
 		float3 right = normalize(decal.rows[0].xyz);
-		float3 flat = right - surface.normal * dot(surface.normal, right);
+		float3 bent = bent_normal(surface.normal, right, numbers);
 
-		if (dot(flat, flat) >= 1.0e-12) {
-			float3 along_u = normalize(flat);
-			float3 along_v = -cross(surface.normal, along_u);
-			float3 bent = normalize(along_u * numbers.x + along_v * numbers.y + surface.normal * numbers.z);
-
-			surface.normal = normalize(lerp(surface.normal, bent, amount));
-		}
+		surface.normal = normalize(lerp(surface.normal, bent, amount));
 	}
 
 	return surface;

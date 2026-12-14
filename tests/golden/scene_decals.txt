@@ -1,0 +1,9 @@
+size 1280 720
+atlas 256 64 levels 5
+picture slot 5 revision 0 spot 16 16 64 32
+picture slot 6 revision 0 spot 112 16 32 32
+level 0 bytes 65536
+level 1 bytes 16384
+level 2 bytes 4096
+level 3 bytes 1024
+level 4 bytes 256

@@ -32,6 +32,7 @@ namespace colby::engine {
 
 	/// a split smooth/rough floor reflecting a wall, with screen-space reflections on.
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription ssr_scene_description();
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription decal_scene_description();
 
 	/// a synchronous one-frame renderer of the whole hdr pipeline.
 	class COLBY_ENGINE_API SceneCapture {
@@ -67,6 +68,9 @@ namespace colby::engine {
 
 		/// copies the numeric buffers of the last frame's prepass and occlusion passes.
 		[[nodiscard]] core::Result<SceneNumericBuffers> numeric_buffers();
+
+		/// the exact gpu decal atlas bytes from the last frame.
+		[[nodiscard]] core::Result<DecalAtlasReadback> decal_atlas_readback() const;
 
 		struct Impl;
 

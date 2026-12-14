@@ -148,7 +148,8 @@ namespace colby::engine {
 		[[nodiscard]] inline core::Result<VmaImage> image(VmaAllocator allocator, std::uint32_t width,
 														  std::uint32_t height, VkFormat format,
 														  VkImageUsageFlags usage, const char* action,
-														  std::uint32_t levels = 1, std::uint32_t layers = 1) {
+														  std::uint32_t levels = 1, std::uint32_t layers = 1,
+														  VkImageCreateFlags flags = 0) {
 			// vulkan requires zero-initialization; zero is also the valid empty bitmask value.
 			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
 			VkImageCreateInfo info{};
@@ -162,8 +163,9 @@ namespace colby::engine {
 			info.tiling = VK_IMAGE_TILING_OPTIMAL;
 			info.usage = usage;
 			info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			info.flags = flags;
 			if (layers == 6) {
-				info.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+				info.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 			}
 			VmaAllocationCreateInfo memory{};
 			memory.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;

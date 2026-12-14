@@ -5,6 +5,7 @@
 #include "core/defer.hpp"
 #include "core/log.hpp"
 #include "core/time.hpp"
+#include "engine/decal.hpp"
 #include "engine/engine.hpp"
 #include "engine/gpu.hpp"
 #include "engine/mesh_capture.hpp"
@@ -52,6 +53,7 @@ namespace colby::runtime {
 		constexpr std::string_view PREPASS_DIFF_FLAG = "--prepass-diff";
 		constexpr std::string_view SSAO_DIFF_FLAG = "--ssao-diff";
 		constexpr std::string_view SSR_DIFF_FLAG = "--ssr-diff";
+		constexpr std::string_view DECAL_DIFF_FLAG = "--decal-diff";
 		constexpr std::string_view STEPS_FLAG = "--steps";
 
 		struct Options {
@@ -65,6 +67,7 @@ namespace colby::runtime {
 			bool prepass_diff = false;
 			bool ssao_diff = false;
 			bool ssr_diff = false;
+			bool decal_diff = false;
 			bool steps_mode = false;
 			std::uint32_t steps = 0;
 		};
@@ -129,6 +132,11 @@ namespace colby::runtime {
 
 				if (word == SSR_DIFF_FLAG) {
 					options.ssr_diff = true;
+					continue;
+				}
+
+				if (word == DECAL_DIFF_FLAG) {
+					options.decal_diff = true;
 					continue;
 				}
 
@@ -1105,6 +1113,84 @@ namespace colby::runtime {
 			return {};
 		}
 
+		core::Result<> decal_diff() {
+			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!opened) {
+				return std::unexpected(opened.error());
+			}
+			const engine::SceneDescription scene = engine::decal_scene_description();
+			const engine::PostSettings settings;
+			auto actual = opened->capture->render(scene, settings, 0.0F);
+			if (!actual) {
+				return std::unexpected(actual.error());
+			}
+
+			std::vector<engine::decal::Key> wanted;
+			for (const auto& entity : scene.entities) {
+				if (!entity.decal.paints()) {
+					continue;
+				}
+				const auto* held = scene.materials.get(entity.renderable.material);
+				const auto material = held == nullptr ? core::abi::Material::DEFAULT : *held;
+				for (const auto& picture : engine::decal::thrown(material)) {
+					if (!picture) {
+						continue;
+					}
+					if (const auto key = engine::decal::key(scene.textures, *picture)) {
+						wanted.push_back(*key);
+					}
+				}
+			}
+			std::ranges::sort(wanted);
+			const auto [unique_first, unique_last] = std::ranges::unique(wanted);
+			wanted.erase(unique_first, unique_last);
+			auto atlas = engine::decal::laid_out(scene.textures, wanted);
+			if (!atlas) {
+				return std::unexpected(core::Error::graphics("the decal harness atlas does not pack"));
+			}
+			std::vector<std::uint8_t> planned;
+			for (const auto& level : atlas->levels) {
+				planned.insert(planned.end(), level.begin(), level.end());
+			}
+			auto gpu_atlas = opened->capture->decal_atlas_readback();
+			if (!gpu_atlas) {
+				return std::unexpected(gpu_atlas.error());
+			}
+			std::vector<std::uint8_t> bytes;
+			for (const auto& level : gpu_atlas->levels) {
+				bytes.insert(bytes.end(), level.begin(), level.end());
+			}
+
+			std::ifstream input(std::filesystem::path("tests") / "golden" / "scene_decals_atlas.bin", std::ios::binary);
+			const std::vector<std::uint8_t> expected_bytes((std::istreambuf_iterator<char>(input)),
+														   std::istreambuf_iterator<char>());
+			const bool plan_same = planned == expected_bytes;
+			const bool atlas_same = bytes == expected_bytes;
+			std::cout << std::format(
+				"decal atlas: gpu_bytes={}/{} cpu_plan={} gpu_readback={} placements={} size={}x{}\n", bytes.size(),
+				expected_bytes.size(), plan_same ? "pass" : "fail", atlas_same ? "pass" : "fail", atlas->spots.size(),
+				gpu_atlas->width, gpu_atlas->height);
+			if (!plan_same) {
+				return std::unexpected(core::Error::graphics("the cpu decal atlas plan differs from rust"));
+			}
+			if (!atlas_same) {
+				return std::unexpected(core::Error::graphics("the gpu decal atlas differs from the rust readback"));
+			}
+
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_decals.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			if (const auto diffed = finish_picture_diff(*expected, *actual, "scene_decals_actual.png",
+														"scene_decals_diff.png", "decal");
+				!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			return {};
+		}
 	} // namespace
 
 	core::Result<> run(const std::vector<std::string>& arguments) {
@@ -1133,6 +1219,9 @@ namespace colby::runtime {
 		}
 		if (options.ssr_diff) {
 			return ssr_diff();
+		}
+		if (options.decal_diff) {
+			return decal_diff();
 		}
 
 		if (options.steps_mode) {

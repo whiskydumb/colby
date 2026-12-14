@@ -4,6 +4,7 @@
 // draw into the post chain's hdr target.
 
 #include "core/abi/camera.hpp"
+#include "core/abi/decal.hpp"
 #include "core/abi/entity.hpp"
 #include "core/abi/material.hpp"
 #include "core/abi/mesh.hpp"
@@ -33,6 +34,10 @@ namespace colby::engine {
 		bool hidden = false;
 		/// what it shines, when it shines anything.
 		core::abi::Light light = core::abi::Light::NONE;
+		/// what it paints onto the surfaces inside its box.
+		core::abi::Decal decal = core::abi::Decal::NONE;
+		/// whether decals landing on it are painted into its surface.
+		bool takes_decals = true;
 	};
 
 	/// the small world the ported scene pass draws.
@@ -60,6 +65,8 @@ namespace colby::engine {
 		bool reflections = false;
 		/// how much of what the reflections find the picture takes.
 		float reflection_strength = 1.0F;
+		/// the `r.decals` budget as a float, before rust's clamp and truncation.
+		float decal_budget = 32.0F;
 	};
 
 	/// the numeric buffers the prepass, occlusion and reflection passes wrote, decoded to f32.
@@ -77,6 +84,13 @@ namespace colby::engine {
 		std::uint32_t occlusion_height = 0;
 		std::uint32_t reflection_width = 0;
 		std::uint32_t reflection_height = 0;
+	};
+
+	/// the exact bytes of the decal atlas, one tightly packed rgba8 level at a time.
+	struct DecalAtlasReadback {
+		std::uint32_t width = 0;
+		std::uint32_t height = 0;
+		std::vector<std::vector<std::uint8_t>> levels;
 	};
 
 	/// a synchronous renderer of the scene's own pass.
@@ -115,6 +129,9 @@ namespace colby::engine {
 		/// the targets have to exist, which means the last frame has to have asked
 		/// for occlusion; the copy is synchronous like the frame itself.
 		[[nodiscard]] core::Result<SceneNumericBuffers> numeric_buffers();
+
+		/// copies the gpu decal atlas out, for exact data-side comparison.
+		[[nodiscard]] core::Result<DecalAtlasReadback> decal_atlas_readback() const;
 
 		struct Impl;
 

@@ -2048,6 +2048,22 @@ impl Scene {
 			.material_values(&self.device, &self.queue)
 	}
 
+	/// The decal atlas's size, picture placements and level bytes, for the
+	/// golden harness's exact data-side comparison.
+	pub fn decal_atlas_readback(
+		&self,
+	) -> Option<(u32, u32, Vec<(u32, u32, [u32; 4])>, Vec<Vec<u8>>)> {
+		let ((width, height), keys, spots) = self.atlas.layout();
+		let placements = keys
+			.iter()
+			.zip(spots.iter())
+			.map(|((slot, revision), spot)| (*slot, *revision, *spot))
+			.collect();
+		self.atlas
+			.bytes(&self.device, &self.queue)
+			.map(|levels| (width, height, placements, levels))
+	}
+
 	/// What the reflections found for each pixel, for a harness. @ref
 	/// [`Reflection::values`].
 	pub fn reflection_values(&self) -> Option<Vec<[f32; 4]>> {

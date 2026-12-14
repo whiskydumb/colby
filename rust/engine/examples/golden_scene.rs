@@ -19,7 +19,7 @@ use std::{fmt::Write as _, path::Path, process::ExitCode};
 
 use colby_core::{
 	abi::{
-		Light, Material, MeshId, Renderable, Texel, TextureData, Transform, World,
+		Decal, Light, Material, MeshId, Renderable, Texel, TextureData, Transform, World,
 		cvar::Value,
 		material::{Blend, MaterialId},
 	},
@@ -1030,6 +1030,205 @@ fn write_lamps(gpu: &Gpu) -> Result<(), String> {
 	write_lamp_numbers(&world)
 }
 
+// deterministic decal pictures. mips are independently marked so a copied
+// level is distinguishable without depending on asset filtering arithmetic.
+fn decal_texture(width: u32, height: u32, normals: bool) -> TextureData {
+	let count = TextureData::full_chain(width, height);
+	let levels = (0..count)
+		.map(|level| {
+			let across = (width >> level).max(1);
+			let down = (height >> level).max(1);
+			let mut bytes = Vec::new();
+			for y in 0..down {
+				for x in 0..across {
+					if normals {
+						bytes.extend_from_slice(&[
+							(128 + ((x + level * 3) % 25)) as u8,
+							(128 + ((y + level * 5) % 21)) as u8,
+							220,
+							255,
+						]);
+					} else {
+						bytes.extend_from_slice(&[
+							((x * 5 + level * 17) % 256) as u8,
+							((y * 9 + level * 29) % 256) as u8,
+							((x * 3 + y * 7 + level * 11) % 256) as u8,
+							if (x + y) % 5 == 0 { 160 } else { 255 },
+						]);
+					}
+				}
+			}
+			bytes
+		})
+		.collect();
+	TextureData {
+		width,
+		height,
+		faces: 1,
+		texel: if normals { Texel::Rgba8Unorm } else { Texel::Rgba8Srgb },
+		levels,
+	}
+}
+
+/// overlapping, edge-crossing and angled decals over real receivers, with a
+/// receiver that refuses them as the negative control.
+fn decal_world() -> World {
+	let (mut world, _) = golden_world();
+	world.camera.position = Vec3::new(0.0, 5.2, 6.4);
+	world.camera.target = Vec3::new(0.0, -0.35, 0.0);
+	world.camera.fov_y = 0.8;
+	world.ambient = Vec3::splat(0.24);
+	world.clear = Vec3::new(0.03, 0.04, 0.055);
+	let hidden: Vec<_> = world
+		.entities
+		.iter()
+		.skip(1)
+		.map(|(id, ..)| id)
+		.collect();
+	for id in hidden {
+		world.entities.set_hidden(id, true);
+	}
+
+	let receiver = world
+		.materials
+		.insert("test/decal_receiver", Material {
+			base_color: Vec3::new(0.42, 0.46, 0.50),
+			roughness: 0.72,
+			..Material::DEFAULT
+		});
+	let cube = world.entities.spawn_at(Transform {
+		position: Vec3::new(-0.75, 0.1, 0.15),
+		rotation: Quat::from_rotation_y(0.2),
+		scale: Vec3::splat(1.2),
+	});
+	world
+		.entities
+		.set_renderable(cube, Renderable::of(MeshId::CUBE, receiver, Vec3::ONE));
+	let refusing = world.entities.spawn_at(Transform {
+		position: Vec3::new(2.0, 0.0, 0.35),
+		rotation: Quat::IDENTITY,
+		scale: Vec3::splat(1.0),
+	});
+	world
+		.entities
+		.set_renderable(refusing, Renderable::of(MeshId::CUBE, receiver, Vec3::ONE));
+	assert!(world.entities.set_takes_decals(refusing, false));
+
+	let color = world
+		.textures
+		.insert("test/decal_color", decal_texture(64, 32, false));
+	let normal = world
+		.textures
+		.insert("test/decal_normal", decal_texture(32, 32, true));
+	let textured = world
+		.materials
+		.insert("test/decal_textured", Material {
+			albedo: color,
+			normal,
+			base_color: Vec3::new(0.95, 0.9, 0.82),
+			opacity: 0.88,
+			metallic: 0.15,
+			roughness: 0.32,
+			..Material::DEFAULT
+		});
+	let red = world
+		.materials
+		.insert("test/decal_red", Material {
+			base_color: Vec3::new(1.0, 0.08, 0.04),
+			opacity: 0.72,
+			metallic: 0.7,
+			roughness: 0.18,
+			..Material::DEFAULT
+		});
+	let blue = world
+		.materials
+		.insert("test/decal_blue", Material {
+			base_color: Vec3::new(0.05, 0.25, 1.0),
+			opacity: 0.82,
+			roughness: 0.42,
+			..Material::DEFAULT
+		});
+	let mut thrown = |position, rotation, scale, material, tint, order, fade| {
+		let id = world
+			.entities
+			.spawn_at(Transform { position, rotation, scale });
+		world.entities.set_renderable(id, Renderable {
+			material,
+			color: tint,
+			..Renderable::NOTHING
+		});
+		assert!(
+			world
+				.entities
+				.set_decal(id, Decal { order, fade, ..Decal::BOX })
+		);
+	};
+	thrown(
+		Vec3::new(-0.35, -0.48, 0.15),
+		Quat::from_rotation_x(-core::f32::consts::FRAC_PI_2 + 0.16),
+		Vec3::new(4.4, 3.0, 1.2),
+		textured,
+		Vec3::new(1.0, 0.92, 0.86),
+		0,
+		0.22,
+	);
+	thrown(
+		Vec3::new(-0.15, -0.44, 0.25),
+		Quat::from_rotation_x(-core::f32::consts::FRAC_PI_2),
+		Vec3::new(2.0, 1.7, 1.1),
+		red,
+		Vec3::new(1.0, 0.75, 0.7),
+		2,
+		0.1,
+	);
+	thrown(
+		Vec3::new(1.0, -0.05, 0.25),
+		Quat::from_rotation_x(-1.05) * Quat::from_rotation_y(-0.35),
+		Vec3::new(2.2, 2.0, 1.5),
+		blue,
+		Vec3::new(0.8, 0.9, 1.0),
+		1,
+		0.0,
+	);
+	world
+}
+
+/// the decal golden, cold, with exact atlas bytes beside it.
+fn write_decals(gpu: &Gpu) -> Result<(), String> {
+	let mut world = decal_world();
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the decal capture does not open: {error}"))?;
+	let image = capture
+		.shoot(&mut world)
+		.map_err(|error| format!("the decal picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_decals.png")))
+		.map_err(|error| format!("the decal picture is not written: {error}"))?;
+	let (width, height, placements, levels) = capture
+		.scene_mut()
+		.decal_atlas_readback()
+		.ok_or_else(|| "the decal atlas does not come back".to_owned())?;
+	std::fs::write(format!("{GOLDEN_DIR}/scene_decals_atlas.bin"), levels.concat())
+		.map_err(|error| format!("the decal atlas is not written: {error}"))?;
+	let mut text =
+		format!("size {} {}\natlas {width} {height} levels {}\n", SIZE.0, SIZE.1, levels.len());
+	for (slot, revision, spot) in placements {
+		writeln!(
+			text,
+			"picture slot {slot} revision {revision} spot {} {} {} {}",
+			spot[0], spot[1], spot[2], spot[3]
+		)
+		.expect("a string writes itself");
+	}
+	for (index, level) in levels.iter().enumerate() {
+		writeln!(text, "level {index} bytes {}", level.len()).expect("a string writes itself");
+	}
+	std::fs::write(format!("{GOLDEN_DIR}/scene_decals.txt"), text)
+		.map_err(|error| format!("the decal numbers write themselves: {error}"))?;
+	println!("wrote {GOLDEN_DIR}/scene_decals.png/txt and scene_decals_atlas.bin");
+	Ok(())
+}
+
 fn run() -> Result<(), String> {
 	let gpu = open_gpu()?;
 	if std::env::args().any(|argument| argument == "--ssao") {
@@ -1037,6 +1236,9 @@ fn run() -> Result<(), String> {
 	}
 	if std::env::args().any(|argument| argument == "--ssr") {
 		return write_ssr(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--decals") {
+		return write_decals(&gpu);
 	}
 	write_pbr(&gpu)?;
 	write_shadows(&gpu)?;

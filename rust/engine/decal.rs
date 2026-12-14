@@ -507,6 +507,73 @@ impl Atlas {
 		true
 	}
 
+	/// How big the atlas is and where its pictures landed, for a harness.
+	#[must_use]
+	pub(crate) fn layout(&self) -> ((u32, u32), &[(u32, u32)], &[[u32; 4]]) {
+		(self.size, &self.asked, &self.spots)
+	}
+
+	/// Every level's bytes, tight rows, for a harness's exact atlas comparison.
+	///
+	/// This is the established readback hook shape: rendering semantics are
+	/// unchanged, but the atlas carries COPY_SRC so the golden harness can
+	/// prove what the queue wrote rather than infer it.
+	#[must_use]
+	pub(crate) fn bytes(&self, device: &Device, queue: &Queue) -> Option<Vec<Vec<u8>>> {
+		let texture = self.colors.texture();
+		let mut levels = Vec::with_capacity(usize::try_from(LEVELS).ok()?);
+
+		for mip_level in 0..LEVELS {
+			let width = texture.width().checked_shr(mip_level)?.max(1);
+			let height = texture.height().checked_shr(mip_level)?.max(1);
+			let row = width.checked_mul(4)?;
+			let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+				* wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+			let staging = device.create_buffer(&wgpu::BufferDescriptor {
+				label: Some("decal atlas readback"),
+				size: u64::from(padded) * u64::from(height),
+				usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+				mapped_at_creation: false,
+			});
+			let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+				label: Some("decal atlas readback"),
+			});
+			encoder.copy_texture_to_buffer(
+				TexelCopyTextureInfo {
+					texture,
+					mip_level,
+					origin: Origin3d::ZERO,
+					aspect: TextureAspect::All,
+				},
+				wgpu::TexelCopyBufferInfo {
+					buffer: &staging,
+					layout: TexelCopyBufferLayout {
+						offset: 0,
+						bytes_per_row: Some(padded),
+						rows_per_image: Some(height),
+					},
+				},
+				Extent3d { width, height, depth_or_array_layers: 1 },
+			);
+			queue.submit([encoder.finish()]);
+			let slice = staging.slice(..);
+			slice.map_async(wgpu::MapMode::Read, |_| {});
+			device
+				.poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
+				.ok()?;
+			let mapped = slice.get_mapped_range().ok()?;
+			let mut bytes = Vec::with_capacity(usize::try_from(row.checked_mul(height)?).ok()?);
+			for line in mapped.chunks(usize::try_from(padded).ok()?) {
+				bytes.extend_from_slice(line.get(..usize::try_from(row).ok()?)?);
+			}
+			drop(mapped);
+			staging.unmap();
+			levels.push(bytes);
+		}
+
+		Some(levels)
+	}
+
 	/// Where a picture is, as a fraction of the atlas. @ref [`inset`].
 	///
 	/// @param key - the picture
@@ -566,7 +633,7 @@ fn texture(device: &Device, size: (u32, u32)) -> Texture {
 		sample_count: 1,
 		dimension: TextureDimension::D2,
 		format: TextureFormat::Rgba8Unorm,
-		usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+		usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
 		view_formats: &[TextureFormat::Rgba8UnormSrgb],
 	})
 }
