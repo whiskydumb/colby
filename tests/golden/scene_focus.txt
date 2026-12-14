@@ -1,0 +1,2 @@
+size 1280 720
+focus 9 range 1.2 blur 24 scene pbr msaa 1

@@ -34,6 +34,12 @@ namespace colby::engine {
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription ssr_scene_description();
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription decal_scene_description();
 
+	/// the lamp golden with volumetric haze in its air.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription haze_scene_description();
+
+	/// the base golden with the lens focused into the scene.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription focus_scene_description();
+
 	/// a synchronous one-frame renderer of the whole hdr pipeline.
 	class COLBY_ENGINE_API SceneCapture {
 	public:
@@ -44,12 +50,15 @@ namespace colby::engine {
 		/// @param shadow_shader - the offline-compiled shadow shader module
 		/// @param occlusion_shader - the offline-compiled occlusion shader module
 		/// @param reflection_shader - the offline-compiled reflection shader module
+		/// @param haze_shader - the offline-compiled haze averaging shader module
+		/// @param focus_shader - the offline-compiled depth-of-field shader module
 		/// @param post_shader - the offline-compiled post shader module
 		/// @param width - the picture's width in texels
 		/// @param height - the picture's height in texels
 		[[nodiscard]] static core::Result<std::unique_ptr<SceneCapture>>
 		create(Gpu& gpu, const std::filesystem::path& scene_shader, const std::filesystem::path& shadow_shader,
 			   const std::filesystem::path& occlusion_shader, const std::filesystem::path& reflection_shader,
+			   const std::filesystem::path& haze_shader, const std::filesystem::path& focus_shader,
 			   const std::filesystem::path& post_shader, std::uint32_t width, std::uint32_t height);
 
 		SceneCapture(const SceneCapture&) = delete;

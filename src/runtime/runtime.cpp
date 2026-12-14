@@ -54,6 +54,8 @@ namespace colby::runtime {
 		constexpr std::string_view SSAO_DIFF_FLAG = "--ssao-diff";
 		constexpr std::string_view SSR_DIFF_FLAG = "--ssr-diff";
 		constexpr std::string_view DECAL_DIFF_FLAG = "--decal-diff";
+		constexpr std::string_view HAZE_DIFF_FLAG = "--haze-diff";
+		constexpr std::string_view FOCUS_DIFF_FLAG = "--focus-diff";
 		constexpr std::string_view STEPS_FLAG = "--steps";
 
 		struct Options {
@@ -68,6 +70,8 @@ namespace colby::runtime {
 			bool ssao_diff = false;
 			bool ssr_diff = false;
 			bool decal_diff = false;
+			bool haze_diff = false;
+			bool focus_diff = false;
 			bool steps_mode = false;
 			std::uint32_t steps = 0;
 		};
@@ -137,6 +141,16 @@ namespace colby::runtime {
 
 				if (word == DECAL_DIFF_FLAG) {
 					options.decal_diff = true;
+					continue;
+				}
+
+				if (word == HAZE_DIFF_FLAG) {
+					options.haze_diff = true;
+					continue;
+				}
+
+				if (word == FOCUS_DIFF_FLAG) {
+					options.focus_diff = true;
 					continue;
 				}
 
@@ -277,6 +291,73 @@ namespace colby::runtime {
 			return static_cast<std::uint32_t>(std::min<std::int64_t>(std::abs(left - right), UINT32_MAX));
 		}
 
+		struct RgbaRounding {
+			std::size_t texels = 0;
+			std::size_t values = 0;
+			std::size_t alpha = 0;
+			std::size_t zero_crossings = 0;
+			std::uint32_t maximum_ulp = 0;
+			bool size = false;
+
+			[[nodiscard]] bool bounded(std::size_t texel_limit, std::uint32_t ulp_limit) const {
+				return size && alpha == 0 && zero_crossings == 0 && texels <= texel_limit && maximum_ulp <= ulp_limit;
+			}
+		};
+
+		[[nodiscard]] RgbaRounding measure_rgba_rounding(const std::vector<std::array<float, 4>>& actual,
+														 const std::vector<std::uint32_t>& expected) {
+			RgbaRounding out;
+			out.size = actual.size() * 4U == expected.size();
+			if (!out.size) {
+				return out;
+			}
+			for (std::size_t texel = 0; texel < actual.size(); ++texel) {
+				bool changed = false;
+				for (std::size_t channel = 0; channel < 4; ++channel) {
+					const auto bits = std::bit_cast<std::uint32_t>(actual[texel][channel]);
+					const std::uint32_t wanted = expected[(texel * 4U) + channel];
+					if (bits != wanted) {
+						changed = true;
+						++out.values;
+						out.alpha += channel == 3U ? 1U : 0U;
+						out.zero_crossings += (bits == 0U) != (wanted == 0U) ? 1U : 0U;
+						out.maximum_ulp = std::max(out.maximum_ulp, ulp_apart(bits, wanted));
+					}
+				}
+				out.texels += changed ? 1U : 0U;
+			}
+			return out;
+		}
+
+		[[nodiscard]] std::size_t sparse_rgba_mismatches(const std::filesystem::path& path, std::string_view first_kind,
+														 const std::vector<std::array<float, 4>>& first,
+														 std::string_view second_kind,
+														 const std::vector<std::array<float, 4>>& second) {
+			std::size_t mismatches = 0;
+			std::ifstream input(path);
+			std::string line;
+			while (std::getline(input, line)) {
+				std::istringstream parts(line);
+				std::string kind;
+				std::size_t index = 0;
+				std::uint32_t x = 0;
+				std::uint32_t y = 0;
+				if (!(parts >> kind >> index >> x >> y) || (kind != first_kind && kind != second_kind)) {
+					continue;
+				}
+				const auto& values = kind == first_kind ? first : second;
+				for (std::size_t channel = 0; channel < 4; ++channel) {
+					std::string hex;
+					parts >> hex;
+					const auto expected = static_cast<std::uint32_t>(std::stoul(hex, nullptr, 16));
+					if (index >= values.size() || std::bit_cast<std::uint32_t>(values[index][channel]) != expected) {
+						++mismatches;
+					}
+				}
+			}
+			return mismatches;
+		}
+
 		struct NumericCapture {
 			std::unique_ptr<engine::Gpu> gpu;
 			std::unique_ptr<engine::SceneCapture> capture;
@@ -297,10 +378,12 @@ namespace colby::runtime {
 			const auto shadow_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "shadow.spv";
 			const auto occlusion_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "occlusion.spv";
 			const auto reflection_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "reflection.spv";
+			const auto haze_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "haze.spv";
+			const auto focus_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "focus.spv";
 			const auto post_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "post.spv";
 			auto capture_result =
 				engine::SceneCapture::create(*opened.gpu, scene_shader, shadow_shader, occlusion_shader,
-											 reflection_shader, post_shader, width, height);
+											 reflection_shader, haze_shader, focus_shader, post_shader, width, height);
 			if (!capture_result) {
 				SDL_Quit();
 				return std::unexpected(capture_result.error());
@@ -562,9 +645,12 @@ namespace colby::runtime {
 			const auto shadow_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "shadow.spv";
 			const auto occlusion_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "occlusion.spv";
 			const auto reflection_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "reflection.spv";
+			const auto haze_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "haze.spv";
+			const auto focus_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "focus.spv";
 			const auto post_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "post.spv";
-			auto capture_result = engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, occlusion_shader,
-															   reflection_shader, post_shader, width, height);
+			auto capture_result =
+				engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, occlusion_shader, reflection_shader,
+											 haze_shader, focus_shader, post_shader, width, height);
 			if (!capture_result) {
 				return std::unexpected(capture_result.error());
 			}
@@ -633,9 +719,12 @@ namespace colby::runtime {
 			const auto shadow_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "shadow.spv";
 			const auto occlusion_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "occlusion.spv";
 			const auto reflection_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "reflection.spv";
+			const auto haze_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "haze.spv";
+			const auto focus_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "focus.spv";
 			const auto post_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "post.spv";
-			auto capture_result = engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, occlusion_shader,
-															   reflection_shader, post_shader, width, height);
+			auto capture_result =
+				engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, occlusion_shader, reflection_shader,
+											 haze_shader, focus_shader, post_shader, width, height);
 			if (!capture_result) {
 				return std::unexpected(capture_result.error());
 			}
@@ -704,9 +793,12 @@ namespace colby::runtime {
 			const auto shadow_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "shadow.spv";
 			const auto occlusion_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "occlusion.spv";
 			const auto reflection_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "reflection.spv";
+			const auto haze_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "haze.spv";
+			const auto focus_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "focus.spv";
 			const auto post_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "post.spv";
-			auto capture_result = engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, occlusion_shader,
-															   reflection_shader, post_shader, width, height);
+			auto capture_result =
+				engine::SceneCapture::create(*gpu, scene_shader, shadow_shader, occlusion_shader, reflection_shader,
+											 haze_shader, focus_shader, post_shader, width, height);
 			if (!capture_result) {
 				return std::unexpected(capture_result.error());
 			}
@@ -1113,6 +1205,151 @@ namespace colby::runtime {
 			return {};
 		}
 
+		[[nodiscard]] core::Result<> haze_diff() {
+			auto opened_result = open_numeric_capture(1280, 720);
+			if (!opened_result) {
+				return std::unexpected(opened_result.error());
+			}
+			const NumericCapture& opened = *opened_result;
+			COLBY_DEFER(SDL_Quit());
+			const engine::SceneDescription scene = engine::haze_scene_description();
+			auto actual_result = opened.capture->render(scene);
+			if (!actual_result) {
+				return std::unexpected(actual_result.error());
+			}
+			auto numeric_result = opened.capture->numeric_buffers();
+			if (!numeric_result) {
+				return std::unexpected(numeric_result.error());
+			}
+			const std::filesystem::path path = std::filesystem::path("tests") / "golden" / "scene_haze_numeric.txt";
+			const auto wanted_haze = checksum_in(path, "haze_fnv1a");
+			const auto wanted_raw = checksum_in(path, "haze_raw_fnv1a");
+			const auto expected_haze_bits = bits_in(std::filesystem::path("tests") / "golden" / "scene_haze_full.bin");
+			const auto expected_raw_bits =
+				bits_in(std::filesystem::path("tests") / "golden" / "scene_haze_raw_full.bin");
+			if (!wanted_haze) {
+				return std::unexpected(wanted_haze.error());
+			}
+			if (!wanted_raw) {
+				return std::unexpected(wanted_raw.error());
+			}
+			if (!expected_haze_bits) {
+				return std::unexpected(expected_haze_bits.error());
+			}
+			if (!expected_raw_bits) {
+				return std::unexpected(expected_raw_bits.error());
+			}
+			const std::uint64_t haze_sum = fnv_floats(flattened4(numeric_result->haze));
+			const std::uint64_t raw_sum = fnv_floats(flattened4(numeric_result->haze_raw));
+			const RgbaRounding haze_rounding = measure_rgba_rounding(numeric_result->haze, *expected_haze_bits);
+			const RgbaRounding raw_rounding = measure_rgba_rounding(numeric_result->haze_raw, *expected_raw_bits);
+			const std::size_t sparse_mismatches =
+				sparse_rgba_mismatches(path, "haze", numeric_result->haze, "raw", numeric_result->haze_raw);
+			// every residual measured on the harness is exactly one half-float step
+			// (8192 ordered f32 ulp), with sparse texels bit-exact. the limits are
+			// just above the measured 919 averaged and 923 raw texels, not a
+			// tolerance for shadow/weighting mistakes: alpha, zero patterns and
+			// the sparse positions must remain exact.
+			const bool numeric_pass =
+				sparse_mismatches == 0 && haze_rounding.bounded(1024, 8192) && raw_rounding.bounded(1024, 8192);
+			std::cout << std::format(
+				"haze numeric: haze={:016x}/{:016x} raw={:016x}/{:016x} haze_texels={}/{}values/{}ulp/{}alpha/{}zero "
+				"raw_texels={}/{}values/{}ulp/{}alpha/{}zero sparse_mismatches={} result={}\n",
+				haze_sum, *wanted_haze, raw_sum, *wanted_raw, haze_rounding.texels, haze_rounding.values,
+				haze_rounding.maximum_ulp, haze_rounding.alpha, haze_rounding.zero_crossings, raw_rounding.texels,
+				raw_rounding.values, raw_rounding.maximum_ulp, raw_rounding.alpha, raw_rounding.zero_crossings,
+				sparse_mismatches, numeric_pass ? "pass" : "fail");
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_haze.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			const auto diffed =
+				finish_picture_diff(*expected, *actual_result, "scene_haze_actual.png", "scene_haze_diff.png", "haze");
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			if (!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (!numeric_pass) {
+				return std::unexpected(core::Error::graphics("the haze numbers differ"));
+			}
+			return {};
+		}
+
+		[[nodiscard]] core::Result<> focus_diff() {
+			auto opened_result = open_numeric_capture(1280, 720);
+			if (!opened_result) {
+				return std::unexpected(opened_result.error());
+			}
+			const NumericCapture& opened = *opened_result;
+			COLBY_DEFER(SDL_Quit());
+			const engine::SceneDescription scene = engine::focus_scene_description();
+			auto actual_result = opened.capture->render(scene);
+			if (!actual_result) {
+				return std::unexpected(actual_result.error());
+			}
+			auto numeric_result = opened.capture->numeric_buffers();
+			if (!numeric_result) {
+				return std::unexpected(numeric_result.error());
+			}
+			const std::filesystem::path path = std::filesystem::path("tests") / "golden" / "scene_focus_numeric.txt";
+			const auto wanted_across = checksum_in(path, "focus_across_fnv1a");
+			const auto wanted_down = checksum_in(path, "focus_down_fnv1a");
+			const auto expected_across_bits =
+				bits_in(std::filesystem::path("tests") / "golden" / "scene_focus_across_full.bin");
+			const auto expected_down_bits =
+				bits_in(std::filesystem::path("tests") / "golden" / "scene_focus_down_full.bin");
+			if (!wanted_across) {
+				return std::unexpected(wanted_across.error());
+			}
+			if (!wanted_down) {
+				return std::unexpected(wanted_down.error());
+			}
+			if (!expected_across_bits) {
+				return std::unexpected(expected_across_bits.error());
+			}
+			if (!expected_down_bits) {
+				return std::unexpected(expected_down_bits.error());
+			}
+			const std::uint64_t across_sum = fnv_floats(flattened4(numeric_result->focus_across));
+			const std::uint64_t down_sum = fnv_floats(flattened4(numeric_result->focus_down));
+			const RgbaRounding across_rounding =
+				measure_rgba_rounding(numeric_result->focus_across, *expected_across_bits);
+			const RgbaRounding down_rounding = measure_rgba_rounding(numeric_result->focus_down, *expected_down_bits);
+			const std::size_t sparse_mismatches = sparse_rgba_mismatches(path, "across", numeric_result->focus_across,
+																		 "down", numeric_result->focus_down);
+			// the lens residuals are smaller but of the same measured class:
+			// exactly one half-float step at most. measured counts are 9 across
+			// texels and 22 down texels; these gates leave only a narrow margin.
+			const bool numeric_pass =
+				sparse_mismatches == 0 && across_rounding.bounded(16, 8192) && down_rounding.bounded(32, 8192);
+			std::cout << std::format("focus numeric: across={:016x}/{:016x} down={:016x}/{:016x} "
+									 "across_texels={}/{}values/{}ulp/{}alpha/{}zero "
+									 "down_texels={}/{}values/{}ulp/{}alpha/{}zero sparse_mismatches={} result={}\n",
+									 across_sum, *wanted_across, down_sum, *wanted_down, across_rounding.texels,
+									 across_rounding.values, across_rounding.maximum_ulp, across_rounding.alpha,
+									 across_rounding.zero_crossings, down_rounding.texels, down_rounding.values,
+									 down_rounding.maximum_ulp, down_rounding.alpha, down_rounding.zero_crossings,
+									 sparse_mismatches, numeric_pass ? "pass" : "fail");
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_focus.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			const auto diffed = finish_picture_diff(*expected, *actual_result, "scene_focus_actual.png",
+													"scene_focus_diff.png", "focus");
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			if (!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (!numeric_pass) {
+				return std::unexpected(core::Error::graphics("the focus numbers differ"));
+			}
+			return {};
+		}
+
 		core::Result<> decal_diff() {
 			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
 			if (!opened) {
@@ -1222,6 +1459,12 @@ namespace colby::runtime {
 		}
 		if (options.decal_diff) {
 			return decal_diff();
+		}
+		if (options.haze_diff) {
+			return haze_diff();
+		}
+		if (options.focus_diff) {
+			return focus_diff();
 		}
 
 		if (options.steps_mode) {

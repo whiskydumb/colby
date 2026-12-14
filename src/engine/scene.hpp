@@ -65,6 +65,8 @@ namespace colby::engine {
 		bool reflections = false;
 		/// how much of what the reflections find the picture takes.
 		float reflection_strength = 1.0F;
+		/// how much of the light crossing a unit of air the air scatters.
+		float haze = 0.0F;
 		/// the `r.decals` budget as a float, before rust's clamp and truncation.
 		float decal_budget = 32.0F;
 	};
@@ -78,12 +80,20 @@ namespace colby::engine {
 		std::vector<std::array<float, 2>> occlusion_raw;
 		std::vector<std::array<float, 4>> reflection;
 		std::vector<std::array<float, 4>> reflection_raw;
+		std::vector<std::array<float, 4>> haze;
+		std::vector<std::array<float, 4>> haze_raw;
+		std::vector<std::array<float, 4>> focus_across;
+		std::vector<std::array<float, 4>> focus_down;
 		std::uint32_t width = 0;
 		std::uint32_t height = 0;
 		std::uint32_t occlusion_width = 0;
 		std::uint32_t occlusion_height = 0;
 		std::uint32_t reflection_width = 0;
 		std::uint32_t reflection_height = 0;
+		std::uint32_t haze_width = 0;
+		std::uint32_t haze_height = 0;
+		std::uint32_t focus_width = 0;
+		std::uint32_t focus_height = 0;
 	};
 
 	/// the exact bytes of the decal atlas, one tightly packed rgba8 level at a time.
@@ -106,6 +116,7 @@ namespace colby::engine {
 		[[nodiscard]] static core::Result<std::unique_ptr<SceneRenderer>>
 		create(Gpu& gpu, const std::filesystem::path& shader_path, const std::filesystem::path& shadow_shader_path,
 			   const std::filesystem::path& occlusion_shader_path, const std::filesystem::path& reflection_shader_path,
+			   const std::filesystem::path& haze_shader_path, const std::filesystem::path& focus_shader_path,
 			   std::uint32_t width, std::uint32_t height);
 
 		SceneRenderer(const SceneRenderer&) = delete;

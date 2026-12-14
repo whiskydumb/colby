@@ -398,6 +398,17 @@ impl Focus {
 			},
 		);
 	}
+
+	/// What the across pass wrote, four floats a texel of the half-sized
+	/// buffer.
+	pub(crate) fn across_values(&self, device: &Device, queue: &Queue) -> Option<Vec<[f32; 4]>> {
+		crate::prepass::halves(device, queue, &self.buffers.as_ref()?.across)
+	}
+
+	/// What the down pass wrote, the same way.
+	pub(crate) fn down_values(&self, device: &Device, queue: &Queue) -> Option<Vec<[f32; 4]>> {
+		crate::prepass::halves(device, queue, &self.buffers.as_ref()?.down)
+	}
 }
 
 /// What this frame asks the blur for, if anything.
@@ -479,7 +490,9 @@ fn half_size(device: &Device, (width, height): (u32, u32), label: &str) -> Textu
 			sample_count: 1,
 			dimension: TextureDimension::D2,
 			format: HDR_FORMAT,
-			usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+			usage: TextureUsages::RENDER_ATTACHMENT
+				| TextureUsages::TEXTURE_BINDING
+				| TextureUsages::COPY_SRC,
 			view_formats: &[],
 		})
 		.create_view(&TextureViewDescriptor::default())

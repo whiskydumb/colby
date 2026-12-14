@@ -2083,15 +2083,24 @@ impl Scene {
 
 	/// What the air along each texel's ray sends towards the eye, averaged, at
 	/// half the picture's size, for a test. @ref [`Haze::values`].
-	#[cfg(test)]
-	pub(crate) fn haze_values(&self) -> Option<Vec<[f32; 4]>> {
+	pub fn haze_values(&self) -> Option<Vec<[f32; 4]>> {
 		self.haze.values(&self.device, &self.queue)
 	}
 
 	/// The same before the average, for a test. @ref [`Haze::raw_values`].
-	#[cfg(test)]
-	pub(crate) fn haze_raw_values(&self) -> Option<Vec<[f32; 4]>> {
+	pub fn haze_raw_values(&self) -> Option<Vec<[f32; 4]>> {
 		self.haze.raw_values(&self.device, &self.queue)
+	}
+
+	/// What the lens wrote after its horizontal pass, for the golden harness.
+	pub fn focus_across_values(&self) -> Option<Vec<[f32; 4]>> {
+		self.focus
+			.across_values(&self.device, &self.queue)
+	}
+
+	/// What the lens wrote after its vertical pass, for the golden harness.
+	pub fn focus_down_values(&self) -> Option<Vec<[f32; 4]>> {
+		self.focus.down_values(&self.device, &self.queue)
 	}
 
 	/// Which making of the haze's buffers the scene holds, for a test.
@@ -2952,8 +2961,9 @@ impl Scene {
 		let source = self.shader.source().to_owned();
 		match self.set_shader(&source) {
 			| Ok(()) => info!(path = ?self.shader.path(), "shader reloaded"),
-			| Err(error) =>
-				error!(%error, "shader did not compile; keeping the pipeline that works"),
+			| Err(error) => {
+				error!(%error, "shader did not compile; keeping the pipeline that works")
+			},
 		}
 	}
 

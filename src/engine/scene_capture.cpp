@@ -375,6 +375,43 @@ namespace colby::engine {
 		return scene;
 	}
 
+	SceneDescription haze_scene_description() {
+		SceneDescription scene = lamp_scene_description();
+		scene.haze = 0.08F;
+		scene.light = Vec3(-0.5F, -1.0F, -0.35F);
+		// the shared lamp scene's narrow hard-edged cone is deliberately broadened
+		// here: the volumetric average is nonlinear at beam edges, and this harness
+		// exercises the same cone/shadow path without depending on a knife-edge.
+		for (SceneEntity& entity : scene.entities) {
+			if (entity.light.kind == core::abi::LightKind::Spot) {
+				entity.transform.position = Vec3(5.477F, 5.477F, 9.583F);
+				entity.light.intensity = 4.0F;
+				entity.light.range = 12.0F;
+				entity.light.inner = 0.55F;
+				entity.light.outer = 1.2F;
+			}
+			if (entity.light.kind == core::abi::LightKind::Point && entity.light.shadow) {
+				entity.transform.position = Vec3(5.477F, 5.477F, 9.583F);
+				entity.light.intensity = 5.0F;
+				entity.light.range = 15.0F;
+			}
+			if (entity.light.kind == core::abi::LightKind::Point && !entity.light.shadow) {
+				entity.transform.position = Vec3(5.8F, 4.7F, 9.0F);
+				entity.light.intensity = 0.3F;
+				entity.light.range = 10.0F;
+			}
+		}
+		return scene;
+	}
+
+	SceneDescription focus_scene_description() {
+		SceneDescription scene = golden_scene_description();
+		scene.camera.focus = 9.0F;
+		scene.camera.focus_range = 1.2F;
+		scene.camera.blur = 24.0F;
+		return scene;
+	}
+
 	struct SceneCapture::Impl {
 		Gpu* gpu = nullptr;
 		std::uint32_t width = 0;
@@ -404,14 +441,15 @@ namespace colby::engine {
 	core::Result<std::unique_ptr<SceneCapture>>
 	SceneCapture::create(Gpu& gpu, const std::filesystem::path& scene_shader,
 						 const std::filesystem::path& shadow_shader, const std::filesystem::path& occlusion_shader,
-						 const std::filesystem::path& reflection_shader, const std::filesystem::path& post_shader,
+						 const std::filesystem::path& reflection_shader, const std::filesystem::path& haze_shader,
+						 const std::filesystem::path& focus_shader, const std::filesystem::path& post_shader,
 						 std::uint32_t width, std::uint32_t height) {
 		auto impl = std::make_unique<Impl>();
 		impl->gpu = &gpu;
 		impl->width = width;
 		impl->height = height;
-		auto scene =
-			SceneRenderer::create(gpu, scene_shader, shadow_shader, occlusion_shader, reflection_shader, width, height);
+		auto scene = SceneRenderer::create(gpu, scene_shader, shadow_shader, occlusion_shader, reflection_shader,
+										   haze_shader, focus_shader, width, height);
 		if (!scene) {
 			return std::unexpected(scene.error());
 		}

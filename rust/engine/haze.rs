@@ -578,7 +578,6 @@ impl Haze {
 	///
 	/// @param device - to build the staging buffer on
 	/// @param queue - to submit the copy on
-	#[cfg(test)]
 	pub(crate) fn values(&self, device: &Device, queue: &Queue) -> Option<Vec<[f32; 4]>> {
 		crate::prepass::halves(device, queue, self.found()?)
 	}
@@ -587,7 +586,6 @@ impl Haze {
 	///
 	/// @param device - to build the staging buffer on
 	/// @param queue - to submit the copy on
-	#[cfg(test)]
 	pub(crate) fn raw_values(&self, device: &Device, queue: &Queue) -> Option<Vec<[f32; 4]>> {
 		crate::prepass::halves(device, queue, &self.buffers.as_ref()?.raw)
 	}
@@ -708,13 +706,7 @@ fn buffers(
 }
 
 /// The copy bit a test reads a buffer back through: a test's and only a test's.
-const fn copied() -> TextureUsages {
-	if cfg!(test) {
-		TextureUsages::COPY_SRC
-	} else {
-		TextureUsages::empty()
-	}
-}
+const fn copied() -> TextureUsages { TextureUsages::COPY_SRC }
 
 /// One pass over one triangle covering its target.
 ///

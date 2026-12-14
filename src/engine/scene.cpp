@@ -142,7 +142,25 @@ namespace colby::engine {
 			float rect[4]{};
 		};
 		static_assert(sizeof(ReflectionTuning) == 96);
+
+		struct HazeTuning {
+			float medium[4]{};
+			float size[4]{};
+			float rect[4]{};
+		};
+		static_assert(sizeof(HazeTuning) == 48);
+
+		struct FocusTuning {
+			float lens[4]{};
+			float range[4]{};
+			float texel[4]{};
+		};
+		static_assert(sizeof(FocusTuning) == 48);
+
 		constexpr float OCCLUSION_RADIUS = 0.5F;
+		constexpr float HAZE_REACH = 64.0F;
+		constexpr float FOCUS_MAX_BLUR = 64.0F;
+		constexpr float FOCUS_MIN_RANGE = 1.0e-4F;
 
 		/// one mip chain waiting for its copy into device memory.
 		struct UploadedTexture {
@@ -630,7 +648,9 @@ namespace colby::engine {
 		/// one full-screen triangle pipeline of the sky-visibility passes.
 		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>>
 		screen_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule shader, const char* fragment,
-						VkFormat format = VK_FORMAT_R32G32_SFLOAT, const char* vertex = "vertex_screen") {
+						VkFormat format = VK_FORMAT_R32G32_SFLOAT, const char* vertex = "vertex_screen",
+						const std::optional<std::pair<VkBlendFactor, VkBlendFactor>>& blend = std::nullopt,
+						bool color_only = false) {
 			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeroed vulkan structs are required
 			std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
 			stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -665,6 +685,18 @@ namespace colby::engine {
 								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_G_BIT) |
 								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_B_BIT) |
 								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_A_BIT);
+			if (color_only) {
+				color.colorWriteMask &= ~static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_A_BIT);
+			}
+			if (blend) {
+				color.blendEnable = VK_TRUE;
+				color.srcColorBlendFactor = blend->first;
+				color.dstColorBlendFactor = blend->second;
+				color.colorBlendOp = VK_BLEND_OP_ADD;
+				color.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+				color.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+				color.alphaBlendOp = VK_BLEND_OP_ADD;
+			}
 			VkPipelineColorBlendStateCreateInfo blending{};
 			blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
 			blending.attachmentCount = 1;
@@ -702,13 +734,10 @@ namespace colby::engine {
 
 	struct SceneRenderer::Impl {
 		Gpu* gpu = nullptr;
-		std::uint32_t width = 0;
-		std::uint32_t height = 0;
 		VkCommandPool command_pool = VK_NULL_HANDLE;
 		VkCommandBuffer command = VK_NULL_HANDLE;
 		VmaImage depth;
 		detail::UniqueHandle<VkImageView> depth_view;
-		bool depth_started = false;
 		VmaBuffer globals_buffer;
 		VmaBuffer plain_buffer;
 		std::size_t plain_vertices = 0;
@@ -742,8 +771,6 @@ namespace colby::engine {
 		detail::UniqueHandle<VkImageView> prepass_surfaces_view;
 		VmaImage prepass_material;
 		detail::UniqueHandle<VkImageView> prepass_material_view;
-		bool prepass_created = false;
-		bool prepass_started = false;
 		detail::UniqueHandle<VkShaderModule> occlusion_shader;
 		detail::UniqueHandle<VkDescriptorSetLayout> occlusion_numbers_layout;
 		detail::UniqueHandle<VkDescriptorSetLayout> occlusion_prepass_layout;
@@ -760,11 +787,6 @@ namespace colby::engine {
 		VkDescriptorSet occlusion_numbers_set = VK_NULL_HANDLE;
 		VkDescriptorSet occlusion_prepass_set = VK_NULL_HANDLE;
 		VkDescriptorSet occlusion_raw_set = VK_NULL_HANDLE;
-		bool occlusion_created = false;
-		bool occlusion_started = false;
-		bool occlusion_bound = false;
-		std::uint32_t occlusion_width = 0;
-		std::uint32_t occlusion_height = 0;
 		detail::UniqueHandle<VkShaderModule> reflection_shader;
 		detail::UniqueHandle<VkDescriptorSetLayout> reflection_numbers_layout;
 		detail::UniqueHandle<VkDescriptorSetLayout> reflection_mirror_layout;
@@ -787,11 +809,49 @@ namespace colby::engine {
 		VkDescriptorSet reflection_prepass_set = VK_NULL_HANDLE;
 		VkDescriptorSet reflection_raw_set = VK_NULL_HANDLE;
 		VkDescriptorSet reflection_averaged_set = VK_NULL_HANDLE;
-		bool reflection_created = false;
-		bool reflection_started = false;
-		bool reflection_bound = false;
-		std::uint32_t reflection_width = 0;
-		std::uint32_t reflection_height = 0;
+
+		detail::UniqueHandle<VkShaderModule> haze_shader;
+		detail::UniqueHandle<VkDescriptorSetLayout> haze_numbers_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> haze_air_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> haze_depth_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> haze_source_layout;
+		detail::UniqueHandle<VkPipelineLayout> haze_march_layout;
+		detail::UniqueHandle<VkPipelineLayout> haze_apply_layout;
+		detail::UniqueHandle<VkPipelineLayout> haze_average_layout;
+		detail::UniqueHandle<VkPipeline> haze_march_pipeline;
+		detail::UniqueHandle<VkPipeline> haze_apply_pipeline;
+		detail::UniqueHandle<VkPipeline> haze_average_pipeline;
+		VmaBuffer haze_tuning;
+		VmaImage haze_raw;
+		detail::UniqueHandle<VkImageView> haze_raw_view;
+		VmaImage haze_averaged;
+		detail::UniqueHandle<VkImageView> haze_averaged_view;
+		VkDescriptorSet haze_numbers_set = VK_NULL_HANDLE;
+		VkDescriptorSet haze_air_set = VK_NULL_HANDLE;
+		VkDescriptorSet haze_depth_set = VK_NULL_HANDLE;
+		VkDescriptorSet haze_raw_set = VK_NULL_HANDLE;
+
+		detail::UniqueHandle<VkShaderModule> focus_shader;
+		detail::UniqueHandle<VkDescriptorSetLayout> focus_numbers_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> focus_texture_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> focus_depth_layout;
+		detail::UniqueHandle<VkPipelineLayout> focus_across_layout;
+		detail::UniqueHandle<VkPipelineLayout> focus_down_layout;
+		detail::UniqueHandle<VkPipelineLayout> focus_over_layout;
+		detail::UniqueHandle<VkPipeline> focus_across_pipeline;
+		detail::UniqueHandle<VkPipeline> focus_down_pipeline;
+		detail::UniqueHandle<VkPipeline> focus_over_pipeline;
+		detail::UniqueHandle<VkSampler> focus_sampler;
+		VmaBuffer focus_tuning;
+		VmaImage focus_across;
+		detail::UniqueHandle<VkImageView> focus_across_view;
+		VmaImage focus_down;
+		detail::UniqueHandle<VkImageView> focus_down_view;
+		VkDescriptorSet focus_numbers_set = VK_NULL_HANDLE;
+		VkDescriptorSet focus_picture_set = VK_NULL_HANDLE;
+		VkDescriptorSet focus_depth_set = VK_NULL_HANDLE;
+		VkDescriptorSet focus_across_set = VK_NULL_HANDLE;
+		VkDescriptorSet focus_down_set = VK_NULL_HANDLE;
 		SceneNumericBuffers numeric;
 		detail::UniqueHandle<VkDescriptorPool> descriptor_pool;
 		VkDescriptorSet frame_set = VK_NULL_HANDLE;
@@ -802,6 +862,30 @@ namespace colby::engine {
 		std::vector<decal::Key> decal_keys;
 		std::vector<std::array<std::uint32_t, 4>> decal_spots;
 		std::pair<std::uint32_t, std::uint32_t> decal_size{decal::CELL, decal::CELL};
+		std::uint32_t width = 0;
+		std::uint32_t height = 0;
+		bool depth_started = false;
+		bool prepass_created = false;
+		bool prepass_started = false;
+		bool occlusion_created = false;
+		bool occlusion_started = false;
+		bool occlusion_bound = false;
+		std::uint32_t occlusion_width = 0;
+		std::uint32_t occlusion_height = 0;
+		bool reflection_created = false;
+		bool reflection_started = false;
+		bool reflection_bound = false;
+		std::uint32_t reflection_width = 0;
+		std::uint32_t reflection_height = 0;
+		bool haze_created = false;
+		bool haze_started = false;
+		std::uint32_t haze_width = 0;
+		std::uint32_t haze_height = 0;
+		bool focus_created = false;
+		bool focus_started = false;
+		std::uint32_t focus_width = 0;
+		std::uint32_t focus_height = 0;
+		bool depth_shader_read = false;
 
 		Impl() = default;
 		Impl(const Impl&) = delete;
@@ -983,6 +1067,7 @@ namespace colby::engine {
 	core::Result<std::unique_ptr<SceneRenderer>> SceneRenderer::create(
 		Gpu& gpu, const std::filesystem::path& shader_path, const std::filesystem::path& shadow_shader_path,
 		const std::filesystem::path& occlusion_shader_path, const std::filesystem::path& reflection_shader_path,
+		const std::filesystem::path& haze_shader_path, const std::filesystem::path& focus_shader_path,
 		std::uint32_t width, std::uint32_t height) {
 		auto impl = std::make_unique<Impl>();
 		impl->gpu = &gpu;
@@ -1010,7 +1095,9 @@ namespace colby::engine {
 
 		COLBY_SCENE_TAKE(impl->depth,
 						 vma_detail::image(allocator, width, height, VK_FORMAT_D32_SFLOAT,
-										   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, "creating the scene depth"));
+										   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) |
+											   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT),
+										   "creating the scene depth"));
 		COLBY_SCENE_TAKE(impl->depth_view,
 						 vma_detail::view(device, impl->depth.get(), VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT));
 		const std::array<std::uint8_t, 7904> empty_globals{};
@@ -1235,6 +1322,104 @@ namespace colby::engine {
 						 vma_detail::buffer(allocator, empty_reflection_tuning.data(), empty_reflection_tuning.size(),
 											VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "creating the reflection tuning"));
 
+		COLBY_SCENE_TAKE(
+			impl->haze_numbers_layout,
+			vkutil::descriptor_layout(device, {vkutil::binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, fragment_only)},
+									  "creating the haze numbers layout"));
+		COLBY_SCENE_TAKE(
+			impl->haze_air_layout,
+			vkutil::descriptor_layout(device,
+									  {vkutil::binding(7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, fragment_only),
+									   vkutil::binding(8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only),
+									   vkutil::binding(9, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only)},
+									  "creating the haze air layout"));
+		COLBY_SCENE_TAKE(
+			impl->haze_depth_layout,
+			vkutil::descriptor_layout(device, {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only)},
+									  "creating the haze depth layout"));
+		COLBY_SCENE_TAKE(
+			impl->haze_source_layout,
+			vkutil::descriptor_layout(device, {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only)},
+									  "creating the haze source layout"));
+		COLBY_SCENE_TAKE(
+			impl->haze_march_layout,
+			occlusion_layout({impl->frame_layout.get(), impl->haze_air_layout.get(), impl->maps->sample_layout()},
+							 "creating the haze march layout"));
+		COLBY_SCENE_TAKE(impl->haze_apply_layout,
+						 occlusion_layout({impl->frame_layout.get(), impl->haze_air_layout.get()},
+										  "creating the haze apply layout"));
+		COLBY_SCENE_TAKE(impl->haze_average_layout,
+						 occlusion_layout({impl->haze_numbers_layout.get(), impl->haze_depth_layout.get(),
+										   impl->haze_source_layout.get()},
+										  "creating the haze average layout"));
+		auto haze_loaded = shader::create_shader_module(device, haze_shader_path);
+		if (!haze_loaded) {
+			return std::unexpected(haze_loaded.error());
+		}
+		impl->haze_shader = vkutil::device_handle<VkShaderModule, vkDestroyShaderModule>(device, *haze_loaded);
+		COLBY_SCENE_TAKE(impl->haze_march_pipeline,
+						 screen_pipeline(device, impl->haze_march_layout.get(), *loaded, "fragment_haze",
+										 VK_FORMAT_R16G16B16A16_SFLOAT, "vertex_sky"));
+		COLBY_SCENE_TAKE(impl->haze_apply_pipeline,
+						 screen_pipeline(device, impl->haze_apply_layout.get(), *loaded, "fragment_haze_apply",
+										 VK_FORMAT_R16G16B16A16_SFLOAT, "vertex_sky",
+										 std::make_pair(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA),
+										 true));
+		COLBY_SCENE_TAKE(impl->haze_average_pipeline,
+						 screen_pipeline(device, impl->haze_average_layout.get(), *haze_loaded, "fragment_average",
+										 VK_FORMAT_R16G16B16A16_SFLOAT));
+		const std::array<std::uint8_t, 48> empty_haze_tuning{};
+		COLBY_SCENE_TAKE(impl->haze_tuning,
+						 vma_detail::buffer(allocator, empty_haze_tuning.data(), empty_haze_tuning.size(),
+											VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "creating the haze tuning"));
+
+		COLBY_SCENE_TAKE(
+			impl->focus_numbers_layout,
+			vkutil::descriptor_layout(device, {vkutil::binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, fragment_only)},
+									  "creating the focus numbers layout"));
+		COLBY_SCENE_TAKE(impl->focus_texture_layout,
+						 vkutil::descriptor_layout(device,
+												   {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only),
+													vkutil::binding(1, VK_DESCRIPTOR_TYPE_SAMPLER, fragment_only)},
+												   "creating the focus texture layout"));
+		COLBY_SCENE_TAKE(
+			impl->focus_depth_layout,
+			vkutil::descriptor_layout(device, {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment_only)},
+									  "creating the focus depth layout"));
+		COLBY_SCENE_TAKE(impl->focus_across_layout,
+						 occlusion_layout({impl->focus_numbers_layout.get(), impl->focus_texture_layout.get(),
+										   impl->focus_depth_layout.get()},
+										  "creating the focus across layout"));
+		COLBY_SCENE_TAKE(impl->focus_down_layout,
+						 occlusion_layout({impl->focus_numbers_layout.get(), impl->focus_texture_layout.get()},
+										  "creating the focus down layout"));
+		COLBY_SCENE_TAKE(impl->focus_over_layout,
+						 occlusion_layout({impl->focus_numbers_layout.get(), impl->focus_texture_layout.get(),
+										   impl->focus_depth_layout.get()},
+										  "creating the focus over layout"));
+		auto focus_loaded = shader::create_shader_module(device, focus_shader_path);
+		if (!focus_loaded) {
+			return std::unexpected(focus_loaded.error());
+		}
+		impl->focus_shader = vkutil::device_handle<VkShaderModule, vkDestroyShaderModule>(device, *focus_loaded);
+		COLBY_SCENE_TAKE(impl->focus_across_pipeline,
+						 screen_pipeline(device, impl->focus_across_layout.get(), *focus_loaded, "fragment_across",
+										 VK_FORMAT_R16G16B16A16_SFLOAT));
+		COLBY_SCENE_TAKE(impl->focus_down_pipeline,
+						 screen_pipeline(device, impl->focus_down_layout.get(), *focus_loaded, "fragment_down",
+										 VK_FORMAT_R16G16B16A16_SFLOAT));
+		COLBY_SCENE_TAKE(impl->focus_over_pipeline,
+						 screen_pipeline(device, impl->focus_over_layout.get(), *focus_loaded, "fragment_over",
+										 VK_FORMAT_R16G16B16A16_SFLOAT, "vertex_screen",
+										 std::make_pair(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA),
+										 true));
+		COLBY_SCENE_TAKE(impl->focus_sampler,
+						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, false));
+		const std::array<std::uint8_t, 48> empty_focus_tuning{};
+		COLBY_SCENE_TAKE(impl->focus_tuning,
+						 vma_detail::buffer(allocator, empty_focus_tuning.data(), empty_focus_tuning.size(),
+											VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "creating the focus tuning"));
+
 		const std::array pool_sizes{
 			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 128},
 			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 8},
@@ -1244,7 +1429,7 @@ namespace colby::engine {
 		VkDescriptorPoolCreateInfo pool_info{};
 		pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 		pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-		pool_info.maxSets = 128;
+		pool_info.maxSets = 160;
 		pool_info.poolSizeCount = static_cast<std::uint32_t>(pool_sizes.size());
 		pool_info.pPoolSizes = pool_sizes.data();
 		VkDescriptorPool held_pool = VK_NULL_HANDLE;
@@ -1258,6 +1443,10 @@ namespace colby::engine {
 			impl->joints_layout.get(),
 			impl->occlusion_numbers_layout.get(),
 			impl->reflection_numbers_layout.get(),
+			impl->haze_numbers_layout.get(),
+			impl->haze_depth_layout.get(),
+			impl->focus_numbers_layout.get(),
+			impl->focus_depth_layout.get(),
 		};
 		auto sets = vkutil::descriptor_sets(device, impl->descriptor_pool.get(), set_layouts,
 											"allocating the scene frame sets");
@@ -1268,6 +1457,10 @@ namespace colby::engine {
 		impl->joints_set = (*sets)[1];
 		impl->occlusion_numbers_set = (*sets)[2];
 		impl->reflection_numbers_set = (*sets)[3];
+		impl->haze_numbers_set = (*sets)[4];
+		impl->haze_depth_set = (*sets)[5];
+		impl->focus_numbers_set = (*sets)[6];
+		impl->focus_depth_set = (*sets)[7];
 		vkutil::write_buffer_descriptor(device, impl->frame_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 										impl->globals_buffer.get(), sizeof(Globals));
 		vkutil::write_image_descriptor(device, impl->frame_set, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -1302,6 +1495,14 @@ namespace colby::engine {
 										impl->occlusion_tuning.get(), 80);
 		vkutil::write_buffer_descriptor(device, impl->reflection_numbers_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 										impl->reflection_tuning.get(), 96);
+		vkutil::write_buffer_descriptor(device, impl->haze_numbers_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+										impl->haze_tuning.get(), sizeof(HazeTuning));
+		vkutil::write_image_descriptor(device, impl->haze_depth_set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->depth_view.get(), VK_NULL_HANDLE);
+		vkutil::write_buffer_descriptor(device, impl->focus_numbers_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+										impl->focus_tuning.get(), sizeof(FocusTuning));
+		vkutil::write_image_descriptor(device, impl->focus_depth_set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->depth_view.get(), VK_NULL_HANDLE);
 		// NOLINTNEXTLINE(clang-analyzer-core.StackAddressEscape)
 		return std::unique_ptr<SceneRenderer>(new SceneRenderer(std::move(impl)));
 	}
@@ -2174,6 +2375,118 @@ namespace colby::engine {
 			impl.occlusion_bound = false;
 		}
 
+		const bool hazing = scene.haze > 0.0F;
+		const bool focusing = scene.camera.is_focusing() && std::isfinite(scene.camera.focus) &&
+							  std::isfinite(scene.camera.focus_range) && std::isfinite(scene.camera.blur);
+		const Mat4 lens_matrix = scene.camera.projection(aspect);
+		const VkImageUsageFlags effect_usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+											   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
+											   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+		if (hazing && !impl.haze_created) {
+			impl.haze_width = std::max(1U, (impl.width + 1U) / 2U);
+			impl.haze_height = std::max(1U, (impl.height + 1U) / 2U);
+			COLBY_SCENE_TAKE(impl.haze_raw,
+							 vma_detail::image(allocator, impl.haze_width, impl.haze_height,
+											   VK_FORMAT_R16G16B16A16_SFLOAT, effect_usage, "creating the raw haze"));
+			COLBY_SCENE_TAKE(impl.haze_raw_view,
+							 vma_detail::view(device, impl.haze_raw.get(), VK_FORMAT_R16G16B16A16_SFLOAT,
+											  VK_IMAGE_ASPECT_COLOR_BIT));
+			COLBY_SCENE_TAKE(impl.haze_averaged, vma_detail::image(allocator, impl.haze_width, impl.haze_height,
+																   VK_FORMAT_R16G16B16A16_SFLOAT, effect_usage,
+																   "creating the averaged haze"));
+			COLBY_SCENE_TAKE(impl.haze_averaged_view,
+							 vma_detail::view(device, impl.haze_averaged.get(), VK_FORMAT_R16G16B16A16_SFLOAT,
+											  VK_IMAGE_ASPECT_COLOR_BIT));
+			auto sets = vkutil::descriptor_sets(device, impl.descriptor_pool.get(),
+												{impl.haze_air_layout.get(), impl.haze_source_layout.get()},
+												"allocating the haze sets");
+			if (!sets) {
+				return std::unexpected(sets.error());
+			}
+			impl.haze_air_set = (*sets)[0];
+			impl.haze_raw_set = (*sets)[1];
+			vkutil::write_buffer_descriptor(device, impl.haze_air_set, 7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+											impl.haze_tuning.get(), sizeof(HazeTuning));
+			vkutil::write_image_descriptor(device, impl.haze_air_set, 8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.depth_view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, impl.haze_air_set, 9, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.haze_averaged_view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(device, impl.haze_raw_set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.haze_raw_view.get(), VK_NULL_HANDLE);
+			impl.haze_created = true;
+		}
+		if (hazing) {
+			HazeTuning tuning;
+			tuning.medium[0] = scene.haze;
+			tuning.medium[1] = HAZE_REACH;
+			tuning.medium[2] = lens_matrix[2][2];
+			tuning.medium[3] = lens_matrix[3][2];
+			tuning.size[0] = static_cast<float>(impl.width);
+			tuning.size[1] = static_cast<float>(impl.height);
+			tuning.rect[2] = static_cast<float>(impl.width);
+			tuning.rect[3] = static_cast<float>(impl.height);
+			void* mapped_tuning = nullptr;
+			if (const VkResult result = vmaMapMemory(allocator, impl.haze_tuning.allocation(), &mapped_tuning);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("mapping the haze tuning", result));
+			}
+			std::memcpy(mapped_tuning, &tuning, sizeof(tuning));
+			vmaUnmapMemory(allocator, impl.haze_tuning.allocation());
+		}
+		if (focusing && !impl.focus_created) {
+			impl.focus_width = std::max(1U, impl.width / 2U);
+			impl.focus_height = std::max(1U, impl.height / 2U);
+			COLBY_SCENE_TAKE(impl.focus_across, vma_detail::image(allocator, impl.focus_width, impl.focus_height,
+																  VK_FORMAT_R16G16B16A16_SFLOAT, effect_usage,
+																  "creating the across focus"));
+			COLBY_SCENE_TAKE(impl.focus_across_view,
+							 vma_detail::view(device, impl.focus_across.get(), VK_FORMAT_R16G16B16A16_SFLOAT,
+											  VK_IMAGE_ASPECT_COLOR_BIT));
+			COLBY_SCENE_TAKE(impl.focus_down,
+							 vma_detail::image(allocator, impl.focus_width, impl.focus_height,
+											   VK_FORMAT_R16G16B16A16_SFLOAT, effect_usage, "creating the down focus"));
+			COLBY_SCENE_TAKE(impl.focus_down_view,
+							 vma_detail::view(device, impl.focus_down.get(), VK_FORMAT_R16G16B16A16_SFLOAT,
+											  VK_IMAGE_ASPECT_COLOR_BIT));
+			auto sets = vkutil::descriptor_sets(
+				device, impl.descriptor_pool.get(),
+				{impl.focus_texture_layout.get(), impl.focus_texture_layout.get(), impl.focus_texture_layout.get()},
+				"allocating the focus sets");
+			if (!sets) {
+				return std::unexpected(sets.error());
+			}
+			impl.focus_picture_set = (*sets)[0];
+			impl.focus_across_set = (*sets)[1];
+			impl.focus_down_set = (*sets)[2];
+			for (auto [set, view] : {
+					 std::pair(impl.focus_picture_set, post.target_view()),
+					 std::pair(impl.focus_across_set, impl.focus_across_view.get()),
+					 std::pair(impl.focus_down_set, impl.focus_down_view.get()),
+				 }) {
+				vkutil::write_image_descriptor(device, set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, view, VK_NULL_HANDLE);
+				vkutil::write_image_descriptor(device, set, 1, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
+											   impl.focus_sampler.get());
+			}
+			impl.focus_created = true;
+		}
+		if (focusing) {
+			FocusTuning tuning;
+			tuning.lens[0] = scene.camera.focus;
+			tuning.lens[1] = std::max(scene.camera.focus_range, FOCUS_MIN_RANGE);
+			tuning.lens[2] = std::min(scene.camera.blur, FOCUS_MAX_BLUR);
+			tuning.range[0] = lens_matrix[2][2];
+			tuning.range[1] = lens_matrix[3][2];
+			tuning.texel[0] = 1.0F / static_cast<float>(impl.focus_width);
+			tuning.texel[1] = 1.0F / static_cast<float>(impl.focus_height);
+			void* mapped_tuning = nullptr;
+			if (const VkResult result = vmaMapMemory(allocator, impl.focus_tuning.allocation(), &mapped_tuning);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("mapping the focus tuning", result));
+			}
+			std::memcpy(mapped_tuning, &tuning, sizeof(tuning));
+			vmaUnmapMemory(allocator, impl.focus_tuning.allocation());
+		}
+
 		if (const VkResult result = vkResetCommandBuffer(impl.command, 0); result != VK_SUCCESS) {
 			return std::unexpected(detail::vk_error("resetting the scene command buffer", result));
 		}
@@ -2560,12 +2873,17 @@ namespace colby::engine {
 		impl.maps->record_sample_transition(impl.command);
 
 		post.prepare_target(impl.command);
-		if (!impl.depth_started) {
-			vkutil::image_barrier(impl.command, impl.depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-								  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+		if (!impl.depth_started || impl.depth_shader_read) {
+			const bool first = !impl.depth_started;
+			vkutil::image_barrier(impl.command, impl.depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT,
+								  first ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+								  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+								  first ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+								  first ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
 								  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
 								  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 			impl.depth_started = true;
+			impl.depth_shader_read = false;
 		}
 
 		VkRenderingAttachmentInfo color{};
@@ -2642,6 +2960,136 @@ namespace colby::engine {
 			vkCmdDrawIndexed(impl.command, index_count, batch.count, first_index, 0, batch.first);
 		}
 		vkCmdEndRendering(impl.command);
+
+		if (hazing || focusing) {
+			vkutil::image_barrier(impl.command, impl.depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT,
+								  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+								  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+								  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+								  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			impl.depth_shader_read = true;
+		}
+		const auto effect_pass = [&](VkImage image, VkImageView view, std::uint32_t pass_width,
+									 std::uint32_t pass_height, VkPipeline pipeline, VkImageLayout before,
+									 VkAttachmentLoadOp load, auto&& bind) {
+			const bool sampled = before == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			if (before != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+				vkutil::image_barrier(
+					impl.command, image, VK_IMAGE_ASPECT_COLOR_BIT, before, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+					sampled ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+					sampled ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+					VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+			}
+			VkRenderingAttachmentInfo target{};
+			target.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+			target.imageView = view;
+			target.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			target.loadOp = load;
+			target.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+			VkRenderingInfo pass{};
+			pass.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+			pass.renderArea = {.offset = {.x = 0, .y = 0}, .extent = {.width = pass_width, .height = pass_height}};
+			pass.layerCount = 1;
+			pass.colorAttachmentCount = 1;
+			pass.pColorAttachments = &target;
+			vkCmdBeginRendering(impl.command, &pass);
+			vkutil::full_viewport(impl.command, pass_width, pass_height);
+			vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+			bind();
+			vkCmdDraw(impl.command, 3, 1, 0, 0);
+			vkCmdEndRendering(impl.command);
+			if (image != post.target_image()) {
+				vkutil::image_barrier(
+					impl.command, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+					VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+					VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			}
+		};
+		if (hazing) {
+			const VkImageLayout held =
+				impl.haze_started ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+			if (!impl.haze_started) {
+				vkutil::image_barrier(impl.command, impl.haze_averaged.get(), VK_IMAGE_ASPECT_COLOR_BIT,
+									  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+									  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+									  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			}
+			effect_pass(impl.haze_raw.get(), impl.haze_raw_view.get(), impl.haze_width, impl.haze_height,
+						impl.haze_march_pipeline.get(), held, VK_ATTACHMENT_LOAD_OP_CLEAR, [&] {
+							vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+													impl.haze_march_layout.get(), 0, 1, &impl.frame_set, 0, nullptr);
+							vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+													impl.haze_march_layout.get(), 1, 1, &impl.haze_air_set, 0, nullptr);
+							VkDescriptorSet shadows = impl.maps->sample_set();
+							vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+													impl.haze_march_layout.get(), 2, 1, &shadows, 0, nullptr);
+						});
+			effect_pass(
+				impl.haze_averaged.get(), impl.haze_averaged_view.get(), impl.haze_width, impl.haze_height,
+				impl.haze_average_pipeline.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ATTACHMENT_LOAD_OP_CLEAR,
+				[&] {
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+											impl.haze_average_layout.get(), 0, 1, &impl.haze_numbers_set, 0, nullptr);
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+											impl.haze_average_layout.get(), 1, 1, &impl.haze_depth_set, 0, nullptr);
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+											impl.haze_average_layout.get(), 2, 1, &impl.haze_raw_set, 0, nullptr);
+				});
+			effect_pass(post.target_image(), post.target_view(), impl.width, impl.height,
+						impl.haze_apply_pipeline.get(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+						VK_ATTACHMENT_LOAD_OP_LOAD, [&] {
+							vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+													impl.haze_apply_layout.get(), 0, 1, &impl.frame_set, 0, nullptr);
+							vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+													impl.haze_apply_layout.get(), 1, 1, &impl.haze_air_set, 0, nullptr);
+						});
+			impl.haze_started = true;
+		}
+		if (focusing) {
+			vkutil::image_barrier(impl.command, post.target_image(), VK_IMAGE_ASPECT_COLOR_BIT,
+								  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+								  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+								  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+								  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			const VkImageLayout held =
+				impl.focus_started ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+			effect_pass(
+				impl.focus_across.get(), impl.focus_across_view.get(), impl.focus_width, impl.focus_height,
+				impl.focus_across_pipeline.get(), held, VK_ATTACHMENT_LOAD_OP_CLEAR, [&] {
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+											impl.focus_across_layout.get(), 0, 1, &impl.focus_numbers_set, 0, nullptr);
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+											impl.focus_across_layout.get(), 1, 1, &impl.focus_picture_set, 0, nullptr);
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+											impl.focus_across_layout.get(), 2, 1, &impl.focus_depth_set, 0, nullptr);
+				});
+			effect_pass(
+				impl.focus_down.get(), impl.focus_down_view.get(), impl.focus_width, impl.focus_height,
+				impl.focus_down_pipeline.get(), held, VK_ATTACHMENT_LOAD_OP_CLEAR, [&] {
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.focus_down_layout.get(),
+											0, 1, &impl.focus_numbers_set, 0, nullptr);
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.focus_down_layout.get(),
+											1, 1, &impl.focus_across_set, 0, nullptr);
+				});
+			vkutil::image_barrier(impl.command, post.target_image(), VK_IMAGE_ASPECT_COLOR_BIT,
+								  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+								  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+								  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+								  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+			effect_pass(
+				post.target_image(), post.target_view(), impl.width, impl.height, impl.focus_over_pipeline.get(),
+				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ATTACHMENT_LOAD_OP_LOAD, [&] {
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.focus_over_layout.get(),
+											0, 1, &impl.focus_numbers_set, 0, nullptr);
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.focus_over_layout.get(),
+											1, 1, &impl.focus_down_set, 0, nullptr);
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.focus_over_layout.get(),
+											2, 1, &impl.focus_depth_set, 0, nullptr);
+				});
+			impl.focus_started = true;
+		}
+
 		if (const VkResult result = vkEndCommandBuffer(impl.command); result != VK_SUCCESS) {
 			return std::unexpected(detail::vk_error("ending the scene pass", result));
 		}
@@ -2658,44 +3106,44 @@ namespace colby::engine {
 
 	core::Result<SceneNumericBuffers> SceneRenderer::numeric_buffers() {
 		const Impl& impl = *impl_;
-		if (!impl.prepass_created || !impl.prepass_started) {
-			return std::unexpected(core::Error::graphics("the prepass has not been drawn"));
-		}
+		const bool prepass_drawn = impl.prepass_created && impl.prepass_started;
 		const std::size_t texels = static_cast<std::size_t>(impl.width) * impl.height;
 		SceneNumericBuffers out;
 		out.width = impl.width;
 		out.height = impl.height;
-		auto depth_bytes = copied_image(impl, impl.prepass_depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT, impl.width,
-										impl.height, texels * 4U, "copying the prepass depth");
-		if (!depth_bytes) {
-			return std::unexpected(depth_bytes.error());
-		}
-		out.prepass_depth.resize(texels);
-		for (std::size_t index = 0; index < texels; ++index) {
-			out.prepass_depth[index] = std::bit_cast<float>(little_u32(depth_bytes->data() + (index * 4U)));
-		}
-		auto surface_bytes = copied_image(impl, impl.prepass_surfaces.get(), VK_IMAGE_ASPECT_COLOR_BIT, impl.width,
-										  impl.height, texels * 8U, "copying the prepass surfaces");
-		if (!surface_bytes) {
-			return std::unexpected(surface_bytes.error());
-		}
-		out.prepass_surfaces.resize(texels);
-		for (std::size_t index = 0; index < texels; ++index) {
-			for (std::size_t channel = 0; channel < 4; ++channel) {
-				out.prepass_surfaces[index][channel] =
-					half_into(little_u16(surface_bytes->data() + (index * 8U) + (channel * 2U)));
+		if (prepass_drawn) {
+			auto depth_bytes = copied_image(impl, impl.prepass_depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT, impl.width,
+											impl.height, texels * 4U, "copying the prepass depth");
+			if (!depth_bytes) {
+				return std::unexpected(depth_bytes.error());
 			}
-		}
-		auto material_bytes = copied_image(impl, impl.prepass_material.get(), VK_IMAGE_ASPECT_COLOR_BIT, impl.width,
-										   impl.height, texels * 8U, "copying the prepass material");
-		if (!material_bytes) {
-			return std::unexpected(material_bytes.error());
-		}
-		out.prepass_material.resize(texels);
-		for (std::size_t index = 0; index < texels; ++index) {
-			for (std::size_t channel = 0; channel < 4; ++channel) {
-				out.prepass_material[index][channel] =
-					half_into(little_u16(material_bytes->data() + (index * 8U) + (channel * 2U)));
+			out.prepass_depth.resize(texels);
+			for (std::size_t index = 0; index < texels; ++index) {
+				out.prepass_depth[index] = std::bit_cast<float>(little_u32(depth_bytes->data() + (index * 4U)));
+			}
+			auto surface_bytes = copied_image(impl, impl.prepass_surfaces.get(), VK_IMAGE_ASPECT_COLOR_BIT, impl.width,
+											  impl.height, texels * 8U, "copying the prepass surfaces");
+			if (!surface_bytes) {
+				return std::unexpected(surface_bytes.error());
+			}
+			out.prepass_surfaces.resize(texels);
+			for (std::size_t index = 0; index < texels; ++index) {
+				for (std::size_t channel = 0; channel < 4; ++channel) {
+					out.prepass_surfaces[index][channel] =
+						half_into(little_u16(surface_bytes->data() + (index * 8U) + (channel * 2U)));
+				}
+			}
+			auto material_bytes = copied_image(impl, impl.prepass_material.get(), VK_IMAGE_ASPECT_COLOR_BIT, impl.width,
+											   impl.height, texels * 8U, "copying the prepass material");
+			if (!material_bytes) {
+				return std::unexpected(material_bytes.error());
+			}
+			out.prepass_material.resize(texels);
+			for (std::size_t index = 0; index < texels; ++index) {
+				for (std::size_t channel = 0; channel < 4; ++channel) {
+					out.prepass_material[index][channel] =
+						half_into(little_u16(material_bytes->data() + (index * 8U) + (channel * 2U)));
+				}
 			}
 		}
 		if (impl.occlusion_started) {
@@ -2729,25 +3177,25 @@ namespace colby::engine {
 				}
 			}
 		}
+		const auto copy_rgba16 = [&](VkImage image, std::uint32_t image_width, std::uint32_t image_height,
+									 std::vector<std::array<float, 4>>& out_values,
+									 const char* action) -> core::Result<> {
+			const std::size_t count = static_cast<std::size_t>(image_width) * image_height;
+			auto bytes =
+				copied_image(impl, image, VK_IMAGE_ASPECT_COLOR_BIT, image_width, image_height, count * 8U, action);
+			if (!bytes) {
+				return std::unexpected(bytes.error());
+			}
+			out_values.resize(count);
+			for (std::size_t index = 0; index < count; ++index) {
+				for (std::size_t channel = 0; channel < 4; ++channel) {
+					out_values[index][channel] = half_into(little_u16(bytes->data() + (index * 8U) + (channel * 2U)));
+				}
+			}
+			return {};
+		};
+
 		if (impl.reflection_started) {
-			const auto copy_rgba16 = [&](VkImage image, std::uint32_t image_width, std::uint32_t image_height,
-										 std::vector<std::array<float, 4>>& out_values,
-										 const char* action) -> core::Result<> {
-				const std::size_t count = static_cast<std::size_t>(image_width) * image_height;
-				auto bytes =
-					copied_image(impl, image, VK_IMAGE_ASPECT_COLOR_BIT, image_width, image_height, count * 8U, action);
-				if (!bytes) {
-					return std::unexpected(bytes.error());
-				}
-				out_values.resize(count);
-				for (std::size_t index = 0; index < count; ++index) {
-					for (std::size_t channel = 0; channel < 4; ++channel) {
-						out_values[index][channel] =
-							half_into(little_u16(bytes->data() + (index * 8U) + (channel * 2U)));
-					}
-				}
-				return {};
-			};
 			out.reflection_width = impl.reflection_width;
 			out.reflection_height = impl.reflection_height;
 			if (auto copied = copy_rgba16(impl.reflection_done.get(), impl.width, impl.height, out.reflection,
@@ -2757,6 +3205,34 @@ namespace colby::engine {
 			}
 			if (auto copied = copy_rgba16(impl.reflection_raw.get(), impl.reflection_width, impl.reflection_height,
 										  out.reflection_raw, "copying the raw reflection values");
+				!copied) {
+				return std::unexpected(copied.error());
+			}
+		}
+		if (impl.haze_started) {
+			out.haze_width = impl.haze_width;
+			out.haze_height = impl.haze_height;
+			if (auto copied = copy_rgba16(impl.haze_averaged.get(), impl.haze_width, impl.haze_height, out.haze,
+										  "copying the haze values");
+				!copied) {
+				return std::unexpected(copied.error());
+			}
+			if (auto copied = copy_rgba16(impl.haze_raw.get(), impl.haze_width, impl.haze_height, out.haze_raw,
+										  "copying the raw haze values");
+				!copied) {
+				return std::unexpected(copied.error());
+			}
+		}
+		if (impl.focus_started) {
+			out.focus_width = impl.focus_width;
+			out.focus_height = impl.focus_height;
+			if (auto copied = copy_rgba16(impl.focus_across.get(), impl.focus_width, impl.focus_height,
+										  out.focus_across, "copying the across focus values");
+				!copied) {
+				return std::unexpected(copied.error());
+			}
+			if (auto copied = copy_rgba16(impl.focus_down.get(), impl.focus_width, impl.focus_height, out.focus_down,
+										  "copying the down focus values");
 				!copied) {
 				return std::unexpected(copied.error());
 			}

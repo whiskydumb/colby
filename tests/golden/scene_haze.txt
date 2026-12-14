@@ -1,0 +1,2 @@
+size 1280 720
+haze 0.08 scene lamps shadows true msaa 1

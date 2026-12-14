@@ -1100,3 +1100,247 @@ float4 fragment_reflections(SkyOutput input) : SV_Target {
 
 	return float4(light * fade, fade) * mirror.size.w;
 }
+
+// volumetric haze, transliterated from rust/engine/shader.wgsl's air section.
+struct Air {
+	float4 medium;
+	float4 size;
+	float4 rect;
+};
+
+[[vk::binding(7, 1)]]
+ConstantBuffer<Air> air;
+[[vk::binding(8, 1)]]
+Texture2D<float> air_depth;
+[[vk::binding(9, 1)]]
+Texture2D air_found;
+
+static const uint AIR_STEPS = 16u;
+static const uint AIR_LAMPS = 4u;
+static const uint AIR_SUN_STEPS = 16u;
+static const float AIR_ASYMMETRY = 0.2;
+static const float AIR_NEAREST = 0.01;
+static const float AIR_PLANE = 0.05;
+
+struct AirRay {
+	float3 origin;
+	float3 way;
+	float far;
+};
+
+float air_distance(float stored) {
+	return air.medium.w / (stored + air.medium.z);
+}
+
+AirRay air_ray(int2 pixel) {
+	float stored = air_depth.Load(int3(pixel, 0));
+	float2 share = (float2(pixel) + 0.5 - air.rect.xy) / air.rect.zw;
+	float2 ndc = float2(share.x * 2.0 - 1.0, 1.0 - share.y * 2.0);
+	float4 point = mul(globals.inverse_view_projection, float4(ndc, stored, 1.0));
+	float3 seen = point.xyz / point.w - globals.eye.xyz;
+	float distance = length(seen);
+	AirRay ray;
+	ray.origin = globals.eye.xyz;
+	ray.way = seen / max(distance, 1.0e-6);
+	ray.far = min(distance, air.medium.y);
+	return ray;
+}
+
+float2 air_span(Lamp lamp, AirRay ray) {
+	float3 offset = ray.origin - lamp.position_range.xyz;
+	float b = dot(ray.way, offset);
+	float c = dot(offset, offset) - lamp.position_range.w * lamp.position_range.w;
+	float discriminant = b * b - c;
+	if (discriminant <= 0.0) {
+		return float2(0.0, 0.0);
+	}
+	float root = sqrt(discriminant);
+	float near = max(-b - root, 0.0);
+	float far = min(-b + root, ray.far);
+	if (far <= near) {
+		return float2(0.0, 0.0);
+	}
+	if (lamp.color.w == 0.0) {
+		return float2(near, far);
+	}
+	return air_cone(lamp, ray, float2(near, far));
+}
+
+float2 air_cone(Lamp lamp, AirRay ray, float2 span) {
+	float3 axis = lamp.direction.xyz;
+	float edge = -lamp.direction.w / lamp.color.w;
+	float edge_square = edge * edge;
+	float3 offset = ray.origin - lamp.position_range.xyz;
+	float way_along = dot(ray.way, axis);
+	float offset_along = dot(offset, axis);
+	float qa = way_along * way_along - edge_square;
+	float qb = 2.0 * (way_along * offset_along - dot(ray.way, offset) * edge_square);
+	float qc = offset_along * offset_along - dot(offset, offset) * edge_square;
+	float discriminant = qb * qb - 4.0 * qa * qc;
+	float cuts[4] = {span.x, span.x, span.y, span.y};
+	if (discriminant > 0.0 && abs(qa) > 1.0e-8) {
+		float root = sqrt(discriminant);
+		float one = (-qb - root) / (2.0 * qa);
+		float other = (-qb + root) / (2.0 * qa);
+		cuts[1] = clamp(min(one, other), span.x, span.y);
+		cuts[2] = clamp(max(one, other), span.x, span.y);
+	}
+	for (uint piece = 0u; piece < 3u; piece++) {
+		float start = cuts[piece];
+		float end = cuts[piece + 1u];
+		if (end <= start) {
+			continue;
+		}
+		float3 middle = offset + ray.way * ((start + end) * 0.5);
+		if (dot(middle, axis) > edge * length(middle)) {
+			return float2(start, end);
+		}
+	}
+	return float2(0.0, 0.0);
+}
+
+float scattered(float cosine) {
+	float g = AIR_ASYMMETRY;
+	float denominator = 1.0 + g * g - 2.0 * g * cosine;
+	return (1.0 - g * g) / (4.0 * 3.14159265 * denominator * sqrt(denominator));
+}
+
+float tapped(Tile tile, float2 at, float depth) {
+	float2 uv = clamp(tile.place.xy + at * tile.place.z, tile.bounds.xy, tile.bounds.zw);
+	return shadow_maps.SampleCmpLevelZero(shadow_sampler, float3(uv, tile.place.w), depth);
+}
+
+float air_lamp_shadowing(Lamp lamp, float3 at) {
+	uint count = uint(max(lamp.shadow.y, 0.0));
+	if (globals.shadow.z < 0.5 || count == 0u) {
+		return 1.0;
+	}
+	float3 towards = lamp.position_range.xyz - at;
+	float reach = length(towards);
+	float push = lamp.shadow.z * reach * 2.0;
+	Landing landed = lamp_landing(lamp, at + towards * (push / max(reach, 1.0e-6)));
+	if (!landed.inside) {
+		return 1.0;
+	}
+	return tapped(globals.lamp_tiles[landed.tile], landed.uv, landed.depth);
+}
+
+float3 air_lamp(Lamp lamp, AirRay ray, float2 span, float offset) {
+	float3 to_lamp = lamp.position_range.xyz - ray.origin;
+	float closest = dot(to_lamp, ray.way);
+	float apart = max(length(to_lamp - ray.way * closest), AIR_NEAREST);
+	float first = atan((span.x - closest) / apart);
+	float last = atan((span.y - closest) / apart);
+	float range_square = lamp.position_range.w * lamp.position_range.w;
+	float total = 0.0;
+	for (uint step = 0u; step < AIR_STEPS; step++) {
+		float angle = lerp(first, last, (float(step) + offset) / float(AIR_STEPS));
+		float along = closest + apart * tan(angle);
+		float3 at = ray.origin + ray.way * along;
+		float3 leaving = at - lamp.position_range.xyz;
+		float distance_square = dot(leaving, leaving);
+		float3 leaving_way = leaving * rsqrt(max(distance_square, 1.0e-8));
+		float cone = clamp(dot(lamp.direction.xyz, leaving_way) * lamp.color.w + lamp.direction.w, 0.0, 1.0);
+		float spread = apart * apart + (along - closest) * (along - closest);
+		total += lamp_falloff(distance_square, range_square) * cone * cone *
+			scattered(dot(leaving_way, -ray.way)) * exp(-air.medium.x * along) *
+			air_lamp_shadowing(lamp, at) * spread;
+	}
+	return lamp.color.rgb * (total * air.medium.x * (last - first) / (float(AIR_STEPS) * apart) * 3.14159265);
+}
+
+float air_sun_shadowing(float3 at) {
+	int slice = cascade_of(dot(at - globals.eye.xyz, globals.forward.xyz));
+	if (globals.shadow.z < 0.5 || slice >= 4) {
+		return 1.0;
+	}
+	Landing landed = cascade_landing(at, slice);
+	if (!landed.inside) {
+		return 1.0;
+	}
+	return tapped(globals.cascade_tiles[landed.tile], landed.uv, landed.depth);
+}
+
+float3 air_sun(AirRay ray, float offset) {
+	float3 travel = normalize(globals.light.xyz);
+	float total = 0.0;
+	for (uint step = 0u; step < AIR_SUN_STEPS; step++) {
+		float along = ray.far * ((float(step) + offset) / float(AIR_SUN_STEPS));
+		total += air_sun_shadowing(ray.origin + ray.way * along) * exp(-air.medium.x * along);
+	}
+	return float3(scattered(dot(travel, -ray.way)) * air.medium.x * ray.far * total / float(AIR_SUN_STEPS) * 3.14159265);
+}
+
+[shader("fragment")]
+float4 fragment_haze(SkyOutput input) : SV_Target {
+	int2 texel = int2(input.clip_position.xy);
+	AirRay ray = air_ray(texel * 2);
+	float offset = (float(tile_at(texel, air.rect)) + 0.5) / 9.0;
+	uint count = min(globals.counts.x, MAX_LAMPS);
+	float3 light = float3(0.0, 0.0, 0.0);
+	uint followed = 0u;
+	for (uint index = 0u; index < count; index++) {
+		if (followed >= AIR_LAMPS) {
+			break;
+		}
+		Lamp lamp = globals.lamps[index];
+		float2 span = air_span(lamp, ray);
+		if (span.y <= span.x) {
+			continue;
+		}
+		followed += 1u;
+		light += air_lamp(lamp, ray, span, offset);
+	}
+	light += air_sun(ray, offset);
+	return float4(light, 1.0);
+}
+
+float3 air_ambient() {
+	if (globals.sky_horizon.w > 0.5) {
+		return float3(0.0, 0.0, 0.0);
+	}
+	return globals.ambient.rgb;
+}
+
+float3 air_blown_up(int2 pixel) {
+	int2 first = int2(air.rect.xy) / 2;
+	int2 last = (int2(air.rect.xy + air.rect.zw) + 1) / 2 - 1;
+	int2 base = pixel / 2;
+	float2 t = float2(pixel - base * 2) * 0.5;
+	float along = air_distance(air_depth.Load(int3(pixel, 0)));
+	int2 places[4] = {
+		clamp(base, first, last),
+		clamp(base + int2(1, 0), first, last),
+		clamp(base + int2(0, 1), first, last),
+		clamp(base + int2(1, 1), first, last),
+	};
+	float3 texels[4];
+	bool own[4];
+	uint nearest = 0u;
+	float closest = 3.4e38;
+	for (uint index = 0u; index < 4u; index++) {
+		float gap = abs(air_distance(air_depth.Load(int3(places[index] * 2, 0))) - along);
+		texels[index] = air_found.Load(int3(places[index], 0)).rgb;
+		own[index] = gap <= AIR_PLANE * along;
+		if (gap < closest) {
+			closest = gap;
+			nearest = index;
+		}
+	}
+	for (uint index = 0u; index < 4u; index++) {
+		if (!own[index]) {
+			texels[index] = texels[nearest];
+		}
+	}
+	float3 upper = texels[0] + (texels[1] - texels[0]) * t.x;
+	float3 lower = texels[2] + (texels[3] - texels[2]) * t.x;
+	return upper + (lower - upper) * t.y;
+}
+
+[shader("fragment")]
+float4 fragment_haze_apply(SkyOutput input) : SV_Target {
+	int2 pixel = int2(input.clip_position.xy);
+	AirRay ray = air_ray(pixel);
+	float kept = exp(-air.medium.x * ray.far);
+	return float4(air_blown_up(pixel) + air_ambient() * (1.0 - kept), 1.0 - kept);
+}

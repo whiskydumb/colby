@@ -19,7 +19,8 @@ use std::{fmt::Write as _, path::Path, process::ExitCode};
 
 use colby_core::{
 	abi::{
-		Decal, Light, Material, MeshId, Renderable, Texel, TextureData, Transform, World,
+		Decal, Light, LightKind, Material, MeshId, Renderable, Texel, TextureData, Transform,
+		World,
 		cvar::Value,
 		material::{Blend, MaterialId},
 	},
@@ -956,6 +957,227 @@ fn write_ssao(gpu: &Gpu) -> Result<(), String> {
 	Ok(())
 }
 
+/// The lamp scene with haze in its air: shadowed cones and point lights are
+/// exactly what the march has to integrate.
+fn haze_world() -> World {
+	let mut world = lamp_world();
+	world.post.haze = 0.08;
+	world.light = Vec3::new(-0.5, -1.0, -0.35);
+	// The shared lamp scene's narrow hard-edged cone is deliberately broadened
+	// here: the volumetric average is nonlinear at beam edges, and this harness
+	// exercises the same cone/shadow path without depending on a knife-edge.
+	let ids = world
+		.entities
+		.iter()
+		.map(|(id, ..)| id)
+		.collect::<Vec<_>>();
+	for id in ids {
+		let shadowed_point = world
+			.entities
+			.light(id)
+			.is_some_and(|light| light.kind == LightKind::Point && light.shadow);
+		let spot = world
+			.entities
+			.light(id)
+			.is_some_and(|light| light.kind == LightKind::Spot);
+		let open_point = world
+			.entities
+			.light(id)
+			.is_some_and(|light| light.kind == LightKind::Point && !light.shadow);
+		if shadowed_point || spot {
+			if let Some(transform) = world.entities.transform_mut(id) {
+				transform.position = Vec3::new(5.477, 5.477, 9.583);
+			}
+		}
+		if open_point {
+			if let Some(transform) = world.entities.transform_mut(id) {
+				transform.position = Vec3::new(5.8, 4.7, 9.0);
+			}
+		}
+		if let Some(light) = world.entities.light_mut(id) {
+			if light.kind == LightKind::Spot {
+				light.intensity = 4.0;
+				light.range = 12.0;
+				light.inner = 0.55;
+				light.outer = 1.2;
+			}
+			if light.kind == LightKind::Point && light.shadow {
+				light.intensity = 5.0;
+				light.range = 15.0;
+			}
+			if light.kind == LightKind::Point && !light.shadow {
+				light.intensity = 0.3;
+				light.range = 10.0;
+			}
+		}
+	}
+	world
+}
+
+/// The base scene with a tight focus plane, so the floor, sky and objects fall
+/// on both sides of the circle-of-confusion ramp.
+fn focus_world() -> World {
+	let (mut world, _) = golden_world();
+	world.camera.focus = 9.0;
+	world.camera.focus_range = 1.2;
+	world.camera.blur = 24.0;
+	world
+}
+
+fn write_haze_numeric(
+	width: u32,
+	height: u32,
+	values: &[[f32; 4]],
+	raw: &[[f32; 4]],
+) -> Result<(), String> {
+	let mut text = format!(
+		"scene_haze_numeric version 1
+size {width} {height}
+haze_fnv1a {:016x}
+haze_raw_fnv1a {:016x}
+",
+		checksum(values.iter().flatten()),
+		checksum(raw.iter().flatten()),
+	);
+	for (x, y) in sample_positions(width, height) {
+		let index = usize::try_from(y * width + x)
+			.map_err(|_| "the haze sample index is too wide".to_owned())?;
+		for (kind, buffer) in [("haze", values), ("raw", raw)] {
+			writeln!(
+				text,
+				"{kind} {index} {x} {y} {:08x} {:08x} {:08x} {:08x}",
+				buffer[index][0].to_bits(),
+				buffer[index][1].to_bits(),
+				buffer[index][2].to_bits(),
+				buffer[index][3].to_bits(),
+			)
+			.expect("a string writes itself");
+		}
+	}
+	std::fs::write(format!("{GOLDEN_DIR}/scene_haze_numeric.txt"), text)
+		.map_err(|error| format!("the haze numbers write themselves: {error}"))
+}
+
+fn write_focus_numeric(
+	width: u32,
+	height: u32,
+	across: &[[f32; 4]],
+	down: &[[f32; 4]],
+) -> Result<(), String> {
+	let mut text = format!(
+		"scene_focus_numeric version 1
+size {width} {height}
+focus_across_fnv1a {:016x}
+focus_down_fnv1a {:016x}
+",
+		checksum(across.iter().flatten()),
+		checksum(down.iter().flatten()),
+	);
+	for (x, y) in sample_positions(width, height) {
+		let index = usize::try_from(y * width + x)
+			.map_err(|_| "the focus sample index is too wide".to_owned())?;
+		for (kind, buffer) in [("across", across), ("down", down)] {
+			writeln!(
+				text,
+				"{kind} {index} {x} {y} {:08x} {:08x} {:08x} {:08x}",
+				buffer[index][0].to_bits(),
+				buffer[index][1].to_bits(),
+				buffer[index][2].to_bits(),
+				buffer[index][3].to_bits(),
+			)
+			.expect("a string writes itself");
+		}
+	}
+	std::fs::write(format!("{GOLDEN_DIR}/scene_focus_numeric.txt"), text)
+		.map_err(|error| format!("the focus numbers write themselves: {error}"))
+}
+
+fn write_haze(gpu: &Gpu) -> Result<(), String> {
+	let mut world = haze_world();
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the haze capture does not open: {error}"))?;
+	let image = capture
+		.shoot(&mut world)
+		.map_err(|error| format!("the haze picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_haze.png")))
+		.map_err(|error| format!("the haze picture is not written: {error}"))?;
+	std::fs::write(
+		format!("{GOLDEN_DIR}/scene_haze.txt"),
+		"size 1280 720\nhaze 0.08 scene lamps shadows true msaa 1\n",
+	)
+	.map_err(|error| format!("the haze configuration writes itself: {error}"))?;
+	let half_width = SIZE.0.div_ceil(2).max(1);
+	let half_height = SIZE.1.div_ceil(2).max(1);
+	let scene = capture.scene_mut();
+	let values = scene
+		.haze_values()
+		.ok_or_else(|| "the haze values do not come back".to_owned())?;
+	let raw = scene
+		.haze_raw_values()
+		.ok_or_else(|| "the raw haze values do not come back".to_owned())?;
+	write_haze_numeric(half_width, half_height, &values, &raw)?;
+	if std::env::args().any(|argument| argument == "--full") {
+		write_bits(
+			"scene_haze_full.bin",
+			&values
+				.iter()
+				.flatten()
+				.copied()
+				.collect::<Vec<_>>(),
+		)?;
+		write_bits(
+			"scene_haze_raw_full.bin",
+			&raw.iter().flatten().copied().collect::<Vec<_>>(),
+		)?;
+	}
+	println!("wrote {GOLDEN_DIR}/scene_haze.png/txt and scene_haze_numeric.txt");
+	Ok(())
+}
+
+fn write_focus(gpu: &Gpu) -> Result<(), String> {
+	let mut world = focus_world();
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the focus capture does not open: {error}"))?;
+	let image = capture
+		.shoot(&mut world)
+		.map_err(|error| format!("the focus picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_focus.png")))
+		.map_err(|error| format!("the focus picture is not written: {error}"))?;
+	std::fs::write(
+		format!("{GOLDEN_DIR}/scene_focus.txt"),
+		"size 1280 720\nfocus 9 range 1.2 blur 24 scene pbr msaa 1\n",
+	)
+	.map_err(|error| format!("the focus configuration writes itself: {error}"))?;
+	let half_width = (SIZE.0 / 2).max(1);
+	let half_height = (SIZE.1 / 2).max(1);
+	let scene = capture.scene_mut();
+	let across = scene
+		.focus_across_values()
+		.ok_or_else(|| "the across focus values do not come back".to_owned())?;
+	let down = scene
+		.focus_down_values()
+		.ok_or_else(|| "the down focus values do not come back".to_owned())?;
+	write_focus_numeric(half_width, half_height, &across, &down)?;
+	if std::env::args().any(|argument| argument == "--full") {
+		write_bits(
+			"scene_focus_across_full.bin",
+			&across
+				.iter()
+				.flatten()
+				.copied()
+				.collect::<Vec<_>>(),
+		)?;
+		write_bits(
+			"scene_focus_down_full.bin",
+			&down.iter().flatten().copied().collect::<Vec<_>>(),
+		)?;
+	}
+	println!("wrote {GOLDEN_DIR}/scene_focus.png/txt and scene_focus_numeric.txt");
+	Ok(())
+}
+
 /// The graphics adapter the goldens are drawn on, Vulkan before anything else.
 fn open_gpu() -> Result<Gpu, String> {
 	match Gpu::open(Backends::VULKAN, None) {
@@ -1239,6 +1461,12 @@ fn run() -> Result<(), String> {
 	}
 	if std::env::args().any(|argument| argument == "--decals") {
 		return write_decals(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--haze") {
+		return write_haze(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--focus") {
+		return write_focus(&gpu);
 	}
 	write_pbr(&gpu)?;
 	write_shadows(&gpu)?;
