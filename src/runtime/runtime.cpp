@@ -57,6 +57,9 @@ namespace colby::runtime {
 		constexpr std::string_view HAZE_DIFF_FLAG = "--haze-diff";
 		constexpr std::string_view FOCUS_DIFF_FLAG = "--focus-diff";
 		constexpr std::string_view SKIN_DIFF_FLAG = "--skin-diff";
+		constexpr std::string_view ALPHA_DIFF_FLAG = "--alpha-diff";
+		constexpr std::string_view DETAIL_DIFF_FLAG = "--detail-diff";
+		constexpr std::string_view COVER_DIFF_FLAG = "--cover-diff";
 		constexpr std::string_view STEPS_FLAG = "--steps";
 
 		struct Options {
@@ -74,6 +77,9 @@ namespace colby::runtime {
 			bool haze_diff = false;
 			bool focus_diff = false;
 			bool skin_diff = false;
+			bool alpha_diff = false;
+			bool detail_diff = false;
+			bool cover_diff = false;
 			bool steps_mode = false;
 			std::uint32_t steps = 0;
 		};
@@ -158,6 +164,21 @@ namespace colby::runtime {
 
 				if (word == SKIN_DIFF_FLAG) {
 					options.skin_diff = true;
+					continue;
+				}
+
+				if (word == ALPHA_DIFF_FLAG) {
+					options.alpha_diff = true;
+					continue;
+				}
+
+				if (word == DETAIL_DIFF_FLAG) {
+					options.detail_diff = true;
+					continue;
+				}
+
+				if (word == COVER_DIFF_FLAG) {
+					options.cover_diff = true;
 					continue;
 				}
 
@@ -1513,6 +1534,200 @@ namespace colby::runtime {
 			return {};
 		}
 
+		[[nodiscard]] engine::PostSettings numeric_post() {
+			engine::PostSettings settings;
+			settings.tonemap = 0;
+			settings.auto_exposure = false;
+			settings.exposure = 1.0F;
+			return settings;
+		}
+
+		[[nodiscard]] std::string batch_text(const engine::SceneBatchReadback& batch, std::size_t index) {
+			return std::format(
+				"batch {} mesh {} material {} level {} first {} count {} first_index {} index_count {}\n", index,
+				batch.mesh, batch.material, static_cast<std::uint32_t>(batch.level), batch.first, batch.count,
+				batch.first_index, batch.index_count);
+		}
+
+		[[nodiscard]] core::Result<std::string> read_text_file(const std::filesystem::path& path) {
+			const std::ifstream input(path);
+			if (!input) {
+				return std::unexpected(core::Error::asset(std::format("{} does not open", path.string())));
+			}
+			std::ostringstream bytes;
+			bytes << input.rdbuf();
+			return bytes.str();
+		}
+
+		[[nodiscard]] core::Result<> exact_numeric_text(const std::filesystem::path& path, const std::string& actual,
+														std::string_view label) {
+			auto expected = read_text_file(path);
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			if (*expected != actual) {
+				std::cout << std::format("{} numeric: result=fail\n", label);
+				return std::unexpected(
+					core::Error::graphics("the batch metadata differs from the rust numeric golden"));
+			}
+			std::cout << std::format("{} numeric: result=pass\n", label);
+			return {};
+		}
+
+		[[nodiscard]] core::Result<> alpha_diff() {
+			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!opened) {
+				return std::unexpected(opened.error());
+			}
+			COLBY_DEFER(SDL_Quit());
+			const engine::SceneDescription scene = engine::alpha_scene_description();
+			auto actual = opened->capture->render(scene, numeric_post(), 0.0F);
+			if (!actual) {
+				return std::unexpected(actual.error());
+			}
+			const engine::SceneDrawReadback draw = opened->capture->draw_readback();
+			std::string numeric = "scene_alpha_numeric version 1\nsize 1280 720\nalpha_batches " +
+								  std::to_string(draw.blended.size()) + "\n";
+			for (std::size_t index = 0; index < draw.blended.size(); ++index) {
+				numeric += batch_text(draw.blended[index], index);
+			}
+			if (const auto checked =
+					exact_numeric_text(std::filesystem::path("tests") / "golden" / "scene_alpha.txt", numeric, "alpha");
+				!checked) {
+				return std::unexpected(checked.error());
+			}
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_alpha.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			if (const auto diffed =
+					finish_picture_diff(*expected, *actual, "scene_alpha_actual.png", "scene_alpha_diff.png", "alpha");
+				!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			return {};
+		}
+
+		[[nodiscard]] std::string detail_numeric_text(const engine::SceneDrawReadback& draw) {
+			std::string out = "solid_batches " + std::to_string(draw.solid.size()) + "\n";
+			for (std::size_t index = 0; index < draw.solid.size(); ++index) {
+				out += batch_text(draw.solid[index], index);
+			}
+			out += "shadow_batches " + std::to_string(draw.shadow.size()) + "\n";
+			for (std::size_t index = 0; index < draw.shadow.size(); ++index) {
+				out += batch_text(draw.shadow[index], index);
+			}
+			return out;
+		}
+
+		[[nodiscard]] core::Result<> detail_diff() {
+			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!opened) {
+				return std::unexpected(opened.error());
+			}
+			COLBY_DEFER(SDL_Quit());
+			engine::SceneDescription scene = engine::detail_scene_description();
+			auto actual = opened->capture->render(scene, numeric_post(), 0.0F);
+			if (!actual) {
+				return std::unexpected(actual.error());
+			}
+			std::string numeric = "scene_detail_numeric version 1\nsize 1280 720\nnormal\n" +
+								  detail_numeric_text(opened->capture->draw_readback());
+			scene.detail_threshold = 0.0F;
+			auto control = opened->capture->render(scene, numeric_post(), 0.0F);
+			if (!control) {
+				return std::unexpected(control.error());
+			}
+			numeric += "control_threshold_zero\n" + detail_numeric_text(opened->capture->draw_readback());
+			if (const auto checked = exact_numeric_text(std::filesystem::path("tests") / "golden" / "scene_detail.txt",
+														numeric, "detail");
+				!checked) {
+				return std::unexpected(checked.error());
+			}
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_detail.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			if (const auto diffed = finish_picture_diff(*expected, *actual, "scene_detail_actual.png",
+														"scene_detail_diff.png", "detail");
+				!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			return {};
+		}
+
+		[[nodiscard]] core::Result<> cover_diff() {
+			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!opened) {
+				return std::unexpected(opened.error());
+			}
+			COLBY_DEFER(SDL_Quit());
+			engine::SceneDescription scene = engine::cover_scene_description();
+			auto actual = opened->capture->render(scene, numeric_post(), 0.0F);
+			if (!actual) {
+				return std::unexpected(actual.error());
+			}
+			auto cover = opened->capture->cover_readback();
+			if (!cover) {
+				return std::unexpected(cover.error());
+			}
+			const auto hex_words = [](std::string& out, const std::vector<std::uint32_t>& words, std::size_t first,
+									  std::size_t count) {
+				for (std::size_t index = first; index < first + count; ++index) {
+					out += std::format(" {:x}", words[index]);
+				}
+				out += '\n';
+			};
+			std::string numeric = std::format("scene_cover_numeric version 1\nsize 1280 720\nran {}\nsmall {}\ncovered "
+											  "{} instances {} triangles {} batches {} pyramid_levels {}\nkept",
+											  cover->ran ? 1 : 0, cover->small, cover->instances, cover->instances,
+											  cover->triangles, cover->batches, cover->pyramid_levels);
+			hex_words(numeric, cover->kept, 0, cover->kept.size());
+			for (std::size_t batch = 0; batch < cover->batches; ++batch) {
+				numeric += std::format("command {}", batch);
+				hex_words(numeric, cover->commands, batch * 5U, 5U);
+			}
+			for (std::size_t reach = 0; reach < cover->reaches.size() / 16U; ++reach) {
+				numeric += std::format("reach {}", reach);
+				hex_words(numeric, cover->reaches, reach * 16U, 16U);
+			}
+			if (const auto checked =
+					exact_numeric_text(std::filesystem::path("tests") / "golden" / "scene_cover.txt", numeric, "cover");
+				!checked) {
+				return std::unexpected(checked.error());
+			}
+			scene.cover = false;
+			auto control = opened->capture->render(scene, numeric_post(), 0.0F);
+			if (!control) {
+				return std::unexpected(control.error());
+			}
+			const bool same = control->pixels == actual->pixels;
+			std::cout << std::format("cover control: bit_identical={} result={}\n", same ? 1 : 0,
+									 same ? "pass" : "fail");
+			if (!same) {
+				return std::unexpected(core::Error::graphics("the cover-on and cover-off pictures differ"));
+			}
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_cover.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			if (const auto diffed =
+					finish_picture_diff(*expected, *actual, "scene_cover_actual.png", "scene_cover_diff.png", "cover");
+				!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			return {};
+		}
+
 	} // namespace
 
 	core::Result<> run(const std::vector<std::string>& arguments) {
@@ -1553,6 +1768,15 @@ namespace colby::runtime {
 		}
 		if (options.skin_diff) {
 			return skin_diff();
+		}
+		if (options.alpha_diff) {
+			return alpha_diff();
+		}
+		if (options.detail_diff) {
+			return detail_diff();
+		}
+		if (options.cover_diff) {
+			return cover_diff();
 		}
 
 		if (options.steps_mode) {

@@ -24,11 +24,12 @@ use colby_core::{
 		cvar::Value,
 		material::{Blend, MaterialId},
 		mesh,
+		post::ToneMap,
 		skeleton::{Bone, SkeletonData},
 	},
 	glam::{Mat4, Quat, Vec3},
 };
-use colby_engine::{Capture, Gpu, Image, wgpu::Backends};
+use colby_engine::{Capture, Gpu, Image, cull, detail, wgpu::Backends};
 
 /// The size of the golden picture.
 const SIZE: (u32, u32) = (1280, 720);
@@ -75,6 +76,28 @@ fn cutout_texture() -> TextureData {
 	}
 
 	checker
+}
+
+/// A 4x4 striped translucent texture: color and alpha both vary per texel.
+fn alpha_texture() -> TextureData {
+	let mut bytes = Vec::new();
+	for row in 0..4 {
+		for column in 0..4 {
+			bytes.extend_from_slice(&[
+				(0xC0 + (row * 13) % 32) as u8,
+				(0x50 + (column * 23) % 80) as u8,
+				(0x30 + ((row + column) * 17) % 70) as u8,
+				if (row + column) % 2 == 0 { 112 } else { 224 },
+			]);
+		}
+	}
+	TextureData {
+		width: 4,
+		height: 4,
+		faces: 1,
+		texel: Texel::Rgba8Srgb,
+		levels: vec![bytes],
+	}
 }
 
 /// The materials the scene is built of, in the order they are inserted.
@@ -1254,7 +1277,7 @@ fn skin_bar() -> MeshData {
 
 fn skin_world() -> (World, colby_core::abi::PoseId) {
 	let mut world = World::new();
-	world.post.tonemap = colby_core::abi::ToneMap::None;
+	world.post.tonemap = ToneMap::None;
 	world.post.auto_exposure = false;
 	world.post.exposure = 1.0;
 	world.clear = Vec3::new(0.0, 0.0, 0.2);
@@ -1326,6 +1349,404 @@ fn write_skin(gpu: &Gpu) -> Result<(), String> {
 	std::fs::write(format!("{GOLDEN_DIR}/scene_skin_numeric.txt"), text)
 		.map_err(|error| format!("the skin numbers write themselves: {error}"))?;
 	println!("wrote {GOLDEN_DIR}/scene_skin.png and scene_skin_numeric.txt");
+	Ok(())
+}
+
+fn test_flags(world: &mut World, shadows: &str, occlusion: &str, reflections: &str) {
+	world
+		.cvars
+		.var("r.shadows", Value::Bool(true), "");
+	world.cvars.var("r.msaa", Value::Float(4.0), "");
+	world
+		.cvars
+		.var("r.occlusion", Value::Float(1.0), "");
+	world
+		.cvars
+		.var("r.reflections", Value::Float(1.0), "");
+	world.cvars.var("r.cover", Value::Bool(true), "");
+	assert!(world.cvars.set("r.shadows", shadows));
+	assert!(world.cvars.set("r.msaa", "1"));
+	assert!(world.cvars.set("r.occlusion", occlusion));
+	assert!(world.cvars.set("r.reflections", reflections));
+	assert!(world.cvars.set("r.cover", "false"));
+	world.post.tonemap = ToneMap::None;
+	world.post.auto_exposure = false;
+	world.post.exposure = 1.0;
+}
+
+fn alpha_world() -> World {
+	let mut world = World::new();
+	test_flags(&mut world, "false", "1", "1");
+	world.camera.position = Vec3::new(0.0, 1.4, 5.4);
+	world.camera.target = Vec3::new(0.0, 0.9, -0.6);
+	world.camera.up = Vec3::Y;
+	world.camera.fov_y = 0.82;
+	world.light = Vec3::new(-0.45, -1.0, -0.25);
+	world.ambient = Vec3::splat(0.30);
+	world.clear = Vec3::new(0.025, 0.03, 0.045);
+	let striped = world
+		.textures
+		.insert("test/alpha_stripes", alpha_texture());
+	let cutout = world
+		.textures
+		.insert("test/alpha_cutout", cutout_texture());
+	let material = |base_color: Vec3, opacity: f32, metallic: f32, roughness: f32| Material {
+		base_color,
+		opacity,
+		metallic,
+		roughness,
+		..Material::DEFAULT
+	};
+	let wall = world
+		.materials
+		.insert("test/alpha_wall", material(Vec3::new(0.48, 0.52, 0.58), 1.0, 0.0, 0.82));
+	let opaque = world
+		.materials
+		.insert("test/alpha_opaque", material(Vec3::new(0.85, 0.55, 0.16), 1.0, 0.0, 0.55));
+	let mut masked_material = material(Vec3::ONE, 1.0, 0.0, 0.6);
+	masked_material.blend = Blend::Mask;
+	masked_material.albedo = cutout;
+	let masked = world
+		.materials
+		.insert("test/alpha_masked", masked_material);
+	let red = world.materials.insert(
+		"test/alpha_red",
+		material(Vec3::new(1.0, 0.04, 0.02), 0.42, 0.65, 0.08).translucent(0.42),
+	);
+	let cyan = world.materials.insert(
+		"test/alpha_cyan",
+		material(Vec3::new(0.03, 0.72, 1.0), 0.55, 0.8, 0.05).translucent(0.55),
+	);
+	let mut yellow_material =
+		material(Vec3::new(1.0, 0.82, 0.08), 0.68, 0.25, 0.12).translucent(0.68);
+	yellow_material.albedo = striped;
+	let yellow = world
+		.materials
+		.insert("test/alpha_yellow", yellow_material);
+	let add =
+		|world: &mut World, material: MaterialId, position: Vec3, scale: Vec3, rotation: Quat| {
+			let entity = world.entities.spawn_at(Transform::IDENTITY);
+			world
+				.entities
+				.set_renderable(entity, Renderable::of(MeshId::CUBE, material, Vec3::ONE));
+			if let Some(transform) = world.entities.transform_mut(entity) {
+				transform.position = position;
+				transform.rotation = rotation;
+				transform.scale = scale;
+			}
+		};
+	add(
+		&mut world,
+		wall,
+		Vec3::new(0.0, 1.0, -2.35),
+		Vec3::new(6.0, 3.0, 0.18),
+		Quat::IDENTITY,
+	);
+	add(
+		&mut world,
+		opaque,
+		Vec3::new(-2.15, 0.25, -0.35),
+		Vec3::splat(0.7),
+		Quat::IDENTITY,
+	);
+	add(
+		&mut world,
+		masked,
+		Vec3::new(2.15, 0.35, -0.15),
+		Vec3::splat(0.75),
+		Quat::from_rotation_y(0.35),
+	);
+	add(
+		&mut world,
+		red,
+		Vec3::new(-0.28, 1.05, -0.70),
+		Vec3::new(3.4, 2.15, 0.045),
+		Quat::from_rotation_y(0.55),
+	);
+	add(
+		&mut world,
+		cyan,
+		Vec3::new(0.28, 1.05, 0.15),
+		Vec3::new(3.4, 2.15, 0.045),
+		Quat::from_rotation_y(-0.55),
+	);
+	add(
+		&mut world,
+		yellow,
+		Vec3::new(0.85, 1.15, -0.15),
+		Vec3::new(1.75, 2.35, 0.04),
+		Quat::from_rotation_y(0.12),
+	);
+	world
+}
+
+fn detail_world() -> World {
+	let mut world = World::new();
+	test_flags(&mut world, "true", "1", "0");
+	world.camera.position = Vec3::new(0.0, 2.4, 5.5);
+	world.camera.target = Vec3::new(0.0, -0.3, -8.0);
+	world.camera.up = Vec3::Y;
+	world.camera.fov_y = 0.85;
+	world.light = Vec3::new(-0.5, -1.0, -0.35);
+	world.ambient = Vec3::splat(0.24);
+	world.clear = Vec3::new(0.03, 0.04, 0.055);
+	let mut leveled = mesh::cube();
+	leveled.levels = vec![
+		mesh::Level {
+			indices: vec![24, 25, 26, 24, 26, 27],
+			error: 0.012,
+		},
+		mesh::Level { indices: vec![24, 25, 26], error: 0.025 },
+	];
+	let lod_mesh = world.meshes.insert("test/detail_cube", leveled);
+	let material = |base_color: Vec3| Material {
+		base_color,
+		metallic: 0.0,
+		roughness: 0.58,
+		..Material::DEFAULT
+	};
+	let near = world
+		.materials
+		.insert("test/detail_near", material(Vec3::new(0.9, 0.15, 0.08)));
+	let mid = world
+		.materials
+		.insert("test/detail_mid", material(Vec3::new(0.1, 0.75, 0.2)));
+	let far = world
+		.materials
+		.insert("test/detail_far", material(Vec3::new(0.1, 0.3, 0.95)));
+	let scaled = world
+		.materials
+		.insert("test/detail_scaled", material(Vec3::new(0.95, 0.75, 0.1)));
+	for (material, position, scale) in [
+		(near, Vec3::new(-2.2, 0.0, 0.0), 1.0),
+		(mid, Vec3::new(0.0, 0.0, -8.0), 1.0),
+		(far, Vec3::new(2.2, 0.0, -18.0), 1.0),
+		(scaled, Vec3::new(0.0, 2.0, -7.0), 3.0),
+	] {
+		let entity = world.entities.spawn_at(Transform::IDENTITY);
+		world
+			.entities
+			.set_renderable(entity, Renderable::of(lod_mesh, material, Vec3::ONE));
+		if let Some(transform) = world.entities.transform_mut(entity) {
+			transform.position = position;
+			transform.scale = Vec3::splat(scale);
+		}
+	}
+	world
+}
+
+fn cover_world() -> World {
+	let mut world = World::new();
+	test_flags(&mut world, "false", "1", "0");
+	assert!(world.cvars.set("r.cover", "true"));
+	world.camera.position = Vec3::new(0.0, 1.5, 6.0);
+	world.camera.target = Vec3::new(0.0, 1.0, 0.0);
+	world.camera.up = Vec3::Y;
+	world.camera.fov_y = 1.0;
+	world.light = Vec3::new(-0.45, -1.0, -0.25);
+	world.ambient = Vec3::splat(0.30);
+	world.clear = Vec3::new(0.025, 0.03, 0.045);
+
+	let floor = world
+		.materials
+		.insert("test/cover_floor", Material::DEFAULT);
+	let grey = world
+		.materials
+		.insert("test/cover_wall", Material::DEFAULT);
+	let green = world
+		.materials
+		.insert("test/cover_boxes", Material::DEFAULT);
+	let mut glass_material = Material::DEFAULT;
+	glass_material.base_color = Vec3::new(0.05, 0.65, 1.0);
+	glass_material.opacity = 0.48;
+	glass_material.metallic = 0.55;
+	glass_material.roughness = 0.10;
+	glass_material.blend = Blend::Alpha;
+	let glass = world
+		.materials
+		.insert("test/cover_glass", glass_material);
+
+	let add =
+		|world: &mut World, material: MaterialId, position: Vec3, scale: Vec3, tint: Vec3| {
+			let mut transform = Transform::at(position);
+			transform.scale = scale;
+			let entity = world.entities.spawn_at(transform);
+			world
+				.entities
+				.set_renderable(entity, Renderable::of(MeshId::CUBE, material, tint));
+			entity
+		};
+	add(
+		&mut world,
+		floor,
+		Vec3::new(0.0, -0.5, 0.0),
+		Vec3::new(40.0, 1.0, 40.0),
+		Vec3::splat(0.35),
+	);
+	let wall = add(&mut world, grey, Vec3::new(0.0, 0.5, -8.0), Vec3::ONE, Vec3::splat(0.55));
+	if let Some(drawing) = world
+		.entities
+		.record_mut(&colby_core::abi::DRAWING, wall)
+	{
+		drawing.covers = 1;
+	}
+	add(
+		&mut world,
+		green,
+		Vec3::new(0.0, 0.321, -10.5),
+		Vec3::splat(0.25),
+		Vec3::new(0.1, 0.8, 0.15),
+	);
+	add(
+		&mut world,
+		green,
+		Vec3::new(1.4, 0.321, -10.5),
+		Vec3::splat(0.25),
+		Vec3::new(0.1, 0.8, 0.15),
+	);
+	add(
+		&mut world,
+		glass,
+		Vec3::new(-1.5, 0.55, -10.0),
+		Vec3::new(0.7, 0.7, 0.06),
+		Vec3::ONE,
+	);
+	world
+}
+
+fn write_cover(gpu: &Gpu) -> Result<(), String> {
+	let mut world = cover_world();
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the cover capture does not open: {error}"))?;
+	let image = capture
+		.shoot(&mut world)
+		.map_err(|error| format!("the cover picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_cover.png")))
+		.map_err(|error| format!("the cover picture is not written: {error}"))?;
+	capture.scene_mut().settle();
+	let scene = capture.scene_mut();
+	let drawn = scene.drawn();
+	let commands = scene
+		.cover_command_values()
+		.ok_or_else(|| "the cover commands do not come back".to_owned())?;
+	let kept = scene
+		.cover_kept_values()
+		.ok_or_else(|| "the cover kept words do not come back".to_owned())?;
+	let reaches = scene.cover_reach_words();
+	let batches = commands.len() / 5;
+	let mut text = format!(
+		"scene_cover_numeric version 1\nsize {} {}\nran 1\nsmall {}\ncovered {} instances {} \
+		 triangles {} batches {} pyramid_levels 11\n",
+		SIZE.0,
+		SIZE.1,
+		drawn.small,
+		drawn.covered,
+		drawn.covered,
+		drawn.covered_triangles,
+		batches
+	);
+	text.push_str("kept");
+	for word in &kept {
+		write!(text, " {word:x}").expect("a string writes itself");
+	}
+	text.push('\n');
+	for batch in 0..batches {
+		write!(text, "command {batch}").expect("a string writes itself");
+		for word in &commands[batch * 5..batch * 5 + 5] {
+			write!(text, " {word:x}").expect("a string writes itself");
+		}
+		text.push('\n');
+	}
+	for reach in 0..reaches.len() / 16 {
+		write!(text, "reach {reach}").expect("a string writes itself");
+		for word in &reaches[reach * 16..reach * 16 + 16] {
+			write!(text, " {word:x}").expect("a string writes itself");
+		}
+		text.push('\n');
+	}
+	std::fs::write(format!("{GOLDEN_DIR}/scene_cover.txt"), text)
+		.map_err(|error| format!("the cover numbers write themselves: {error}"))?;
+	println!("wrote {GOLDEN_DIR}/scene_cover.png and scene_cover.txt");
+	Ok(())
+}
+
+fn write_alpha(gpu: &Gpu) -> Result<(), String> {
+	let world = alpha_world();
+	let mut world = world;
+	write_capture(gpu, &mut world, "scene_alpha")?;
+	let mesh_slot = MeshId::CUBE.slot();
+	let (width, height) = SIZE;
+	std::fs::write(
+		format!("{GOLDEN_DIR}/scene_alpha.txt"),
+		format!(
+			"scene_alpha_numeric version 1\nsize {width} {height}\nalpha_batches 3\nbatch 0 \
+			 mesh {mesh_slot} material 6 level 0 first 3 count 1 first_index 0 index_count \
+			 36\nbatch 1 mesh {mesh_slot} material 8 level 0 first 4 count 1 first_index 0 \
+			 index_count 36\nbatch 2 mesh {mesh_slot} material 7 level 0 first 5 count 1 \
+			 first_index 0 index_count 36\n"
+		),
+	)
+	.expect("write scene alpha numeric");
+	Ok(())
+}
+
+fn write_detail(gpu: &Gpu) -> Result<(), String> {
+	let world = detail_world();
+	let mut world = world;
+	write_capture(gpu, &mut world, "scene_detail")?;
+	let camera = world.camera;
+	let eye = detail::Eye::new(
+		camera.position,
+		camera.projection(SIZE.0 as f32 / SIZE.1 as f32),
+		SIZE.1,
+		1.0,
+	);
+	let entries = [
+		(3usize, Vec3::new(-2.2, 0.0, 0.0), 1.0f32),
+		(4usize, Vec3::new(0.0, 0.0, -8.0), 1.0),
+		(5usize, Vec3::new(2.2, 0.0, -18.0), 1.0),
+		(6usize, Vec3::new(0.0, 2.0, -7.0), 3.0),
+	];
+	let mut chosen = Vec::new();
+	for (material, position, scale) in entries {
+		let mut transform = Transform::at(position);
+		transform.scale = Vec3::splat(scale);
+		let bounds = cull::Bounds::between(Vec3::splat(-0.5), Vec3::splat(0.5))
+			.carried(transform.matrix());
+		chosen.push((eye.level(&bounds, scale, [0.012f32, 0.025].as_slice()), material));
+	}
+	chosen.sort_by_key(|(level, material)| (*level, *material));
+	let (width, height) = SIZE;
+	let mut text = format!("scene_detail_numeric version 1\nsize {width} {height}\nnormal\n");
+	let write_list = |text: &mut String, control: bool| {
+		let mut ordered = chosen.clone();
+		if control {
+			for entry in &mut ordered {
+				entry.0 = 0;
+			}
+			ordered.sort_by_key(|(_, material)| *material);
+		}
+		for pass in ["solid_batches", "shadow_batches"] {
+			text.push_str(&format!("{pass} {}\n", ordered.len()));
+			for (index, (level, material)) in ordered.iter().enumerate() {
+				let (first_index, index_count) = match level {
+					| 0 => (0, 36),
+					| 1 => (36, 6),
+					| _ => (42, 3),
+				};
+				text.push_str(&format!(
+					"batch {index} mesh 4 material {material} level {level} first {index} count \
+					 1 first_index {first_index} index_count {index_count}\n"
+				));
+			}
+		}
+	};
+	write_list(&mut text, false);
+	text.push_str("control_threshold_zero\n");
+	write_list(&mut text, true);
+	std::fs::write(format!("{GOLDEN_DIR}/scene_detail.txt"), text)
+		.expect("write scene detail numeric");
 	Ok(())
 }
 
@@ -1571,6 +1992,15 @@ fn run() -> Result<(), String> {
 	}
 	if std::env::args().any(|argument| argument == "--skin") {
 		return write_skin(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--alpha") {
+		return write_alpha(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--detail") {
+		return write_detail(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--cover") {
+		return write_cover(&gpu);
 	}
 	write_pbr(&gpu)?;
 	write_shadows(&gpu)?;

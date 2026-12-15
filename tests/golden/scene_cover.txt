@@ -1,0 +1,15 @@
+scene_cover_numeric version 1
+size 1280 720
+ran 1
+small 2
+covered 1 instances 1 triangles 12 batches 4 pyramid_levels 11
+kept 1 1 0 1 1
+command 0 24 1 0 0 0
+command 1 24 1 0 0 0
+command 2 24 1 0 0 0
+command 3 24 1 0 0 0
+reach 0 0 bf000000 0 0 41a00000 0 0 0 0 3f000000 0 c 0 0 41a00000 0
+reach 1 0 3f000000 c1000000 1 3f000000 0 0 1 0 3f000000 0 c 0 0 3f000000 0
+reach 2 0 3ea45a1d c1280000 2 3e000000 0 0 2 0 3e000000 0 c 0 0 3e000000 0
+reach 3 3fb33333 3ea45a1d c1280000 2 3e000000 0 0 2 0 3e000000 0 c 0 0 3e000000 0
+reach 4 bfc00000 3f0ccccd c1200000 3 3eb33333 0 0 4 0 3eb33333 0 c 0 0 3cf5c28f 0

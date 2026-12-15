@@ -3,6 +3,7 @@
 #include "core/half.hpp"
 #include "engine/brdf.hpp"
 #include "engine/decal.hpp"
+#include "engine/detail.hpp"
 #include "engine/gpu.hpp"
 #include "engine/post.hpp"
 #include "engine/shader.hpp"
@@ -54,6 +55,36 @@ namespace colby::engine {
 		constexpr std::array<std::uint32_t, 4> NO_JOINTS{0, 0, 0, 0};
 		constexpr std::size_t JOINT_MATRICES = core::abi::MAX_POSES * core::abi::MAX_BONES;
 		constexpr std::size_t JOINT_BYTES = JOINT_MATRICES * 64U;
+		constexpr std::uint32_t COVER_TILE = 8;
+		constexpr std::uint32_t COVER_ROW = 64;
+		constexpr std::uint32_t COVER_CHUNK = 16;
+		constexpr std::uint32_t COVER_COMMAND_SIZE = 20;
+		constexpr std::size_t COVER_PLACEMENT_BYTES = 128;
+
+		struct CoverReach {
+			std::array<float, 3> center{};
+			std::uint32_t batch = 0;
+			std::array<float, 3> x{};
+			std::uint32_t first = 0;
+			std::array<float, 3> y{};
+			std::uint32_t triangles = 0;
+			std::array<float, 3> z{};
+			std::uint32_t spare = 0;
+		};
+		static_assert(sizeof(CoverReach) == 64);
+
+		struct CoverTuning {
+			std::array<float, 16> view_projection{};
+			std::array<float, 4> rect{};
+			std::array<std::uint32_t, 4> counts{};
+		};
+		static_assert(sizeof(CoverTuning) == 96);
+
+		struct CoverLevel {
+			std::uint32_t index = 0;
+			std::array<std::uint32_t, 3> spare{};
+		};
+		static_assert(sizeof(CoverLevel) == 16);
 
 // exact vulkan/abi layouts and one result-moving helper are deliberately
 // written in the shape the api and the shader use.
@@ -86,7 +117,7 @@ namespace colby::engine {
 			float surface[4]{};
 		};
 		struct Globals {
-			float view_projection[16]{};
+			std::array<float, 16> view_projection{};
 			float inverse_view_projection[16]{};
 			float light[4]{};
 			float ambient[4]{};
@@ -103,7 +134,7 @@ namespace colby::engine {
 			float sky_zenith[4]{};
 			float sky_horizon[4]{};
 			float sky_ground[4]{};
-			std::uint32_t counts[4]{};
+			std::array<std::uint32_t, 4> counts{};
 			float probe_grid[4]{};
 			std::uint32_t probe_counts[4]{};
 			Lamp lamps[MAX_LAMPS];
@@ -143,14 +174,14 @@ namespace colby::engine {
 			float view_z[4]{};
 			float lens[4]{};
 			float size[4]{};
-			float rect[4]{};
+			std::array<float, 4> rect{};
 		};
 		static_assert(sizeof(ReflectionTuning) == 96);
 
 		struct HazeTuning {
 			float medium[4]{};
 			float size[4]{};
-			float rect[4]{};
+			std::array<float, 4> rect{};
 		};
 		static_assert(sizeof(HazeTuning) == 48);
 
@@ -199,6 +230,7 @@ namespace colby::engine {
 			std::uint32_t index_count = 0;
 			std::uint32_t revision = UINT32_MAX;
 			std::vector<LevelRun> levels;
+			std::vector<float> errors;
 			Vec3 bounds_center{0.0F};
 			Vec3 bounds_half{0.0F};
 			std::vector<std::optional<BoneBox>> bones;
@@ -227,6 +259,7 @@ namespace colby::engine {
 			std::uint32_t count = 0;
 			std::uint8_t level = 0;
 			Blend blend = Blend::Opaque;
+			bool small = false;
 		};
 
 		struct Ordered {
@@ -304,6 +337,29 @@ namespace colby::engine {
 				return std::bit_cast<std::int32_t>(ordered);
 			};
 			return key(one) < key(two);
+		}
+
+		/// rust scene::grain: milliparts of a depth, nan as nought, with rust's
+		/// comparisons-only clamp before the truncating integer conversion.
+		[[nodiscard]] std::int32_t grain(float depth) {
+			if (std::isnan(depth)) {
+				return 0;
+			}
+			constexpr float GRAIN = 1000.0F;
+			const float scaled = depth * GRAIN;
+			const float low = static_cast<float>(INT16_MIN) * GRAIN;
+			const float high = static_cast<float>(INT16_MAX) * GRAIN;
+			return static_cast<std::int32_t>(core::detail::rust_clamp(scaled, low, high));
+		}
+
+		[[nodiscard]] detail_lod::PlacedBox detail_box(const Placed& placed) {
+			detail_lod::PlacedBox out;
+			out.center = placed.center;
+			out.edges[0] = placed.edges[0];
+			out.edges[1] = placed.edges[1];
+			out.edges[2] = placed.edges[2];
+			out.round = placed.round;
+			return out;
 		}
 
 		[[nodiscard]] bool behind(float distance, float reach) {
@@ -714,7 +770,8 @@ namespace colby::engine {
 		/// one static or skinned mesh pipeline of this slice.
 		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>>
 		mesh_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule shader, const char* fragment,
-					  VkFormat format, VkFormat depth_format, std::uint32_t color_count = 1, bool skinned = false) {
+					  VkFormat format, VkFormat depth_format, std::uint32_t color_count = 1, bool skinned = false,
+					  bool alpha = false) {
 			const auto& static_layout = vkutil::static_mesh_vertex_input();
 			const auto& skinned_layout = vkutil::skinned_mesh_vertex_input();
 			const VkVertexInputBindingDescription* bindings =
@@ -763,13 +820,22 @@ namespace colby::engine {
 			VkPipelineDepthStencilStateCreateInfo depth{};
 			depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
 			depth.depthTestEnable = VK_TRUE;
-			depth.depthWriteEnable = VK_TRUE;
+			depth.depthWriteEnable = alpha ? VK_FALSE : VK_TRUE;
 			depth.depthCompareOp = VK_COMPARE_OP_LESS;
 			VkPipelineColorBlendAttachmentState color{};
 			color.colorWriteMask = static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_R_BIT) |
 								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_G_BIT) |
 								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_B_BIT) |
 								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_A_BIT);
+			if (alpha) {
+				color.blendEnable = VK_TRUE;
+				color.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+				color.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+				color.colorBlendOp = VK_BLEND_OP_ADD;
+				color.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+				color.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+				color.alphaBlendOp = VK_BLEND_OP_ADD;
+			}
 			VkPipelineColorBlendStateCreateInfo blending{};
 			blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
 			const std::array colors{color, color};
@@ -807,6 +873,93 @@ namespace colby::engine {
 			}
 			return vkutil::device_handle<VkPipeline, vkDestroyPipeline>(device, held);
 		}
+		/// one view of exactly one mip level.
+		[[nodiscard]] Result<detail::UniqueHandle<VkImageView>> mip_view(VkDevice device, VkImage image,
+																		 VkFormat format, std::uint32_t level) {
+			VkImageViewCreateInfo info{};
+			info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+			info.image = image;
+			info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			info.format = format;
+			info.subresourceRange = {
+				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+				.baseMipLevel = level,
+				.levelCount = 1,
+				.baseArrayLayer = 0,
+				.layerCount = 1,
+			};
+			VkImageView held = VK_NULL_HANDLE;
+			if (const VkResult result = vkCreateImageView(device, &info, nullptr, &held); result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("creating a cover pyramid level view", result));
+			}
+			return detail::UniqueHandle<VkImageView>(
+				held, [device](VkImageView view) { vkDestroyImageView(device, view, nullptr); });
+		}
+
+		/// one compute pipeline of the cover test.
+		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>>
+		compute_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule shader, const char* entry) {
+			const VkPipelineShaderStageCreateInfo stage{
+				.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+				.pNext = nullptr,
+				.flags = 0,
+				.stage = VK_SHADER_STAGE_COMPUTE_BIT,
+				.module = shader,
+				.pName = entry,
+				.pSpecializationInfo = nullptr,
+			};
+			const VkComputePipelineCreateInfo info{
+				.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+				.pNext = nullptr,
+				.flags = 0,
+				.stage = stage,
+				.layout = layout,
+				.basePipelineHandle = VK_NULL_HANDLE,
+				.basePipelineIndex = 0,
+			};
+			VkPipeline held = VK_NULL_HANDLE;
+			if (const VkResult result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &held);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("creating a cover compute pipeline", result));
+			}
+			return vkutil::device_handle<VkPipeline, vkDestroyPipeline>(device, held);
+		}
+
+		/// one compute-to-compute or compute-to-draw memory dependency.
+		inline void memory_barrier(VkCommandBuffer command, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+								   VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+			VkMemoryBarrier2 barrier{};
+			barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+			barrier.srcStageMask = src_stage;
+			barrier.srcAccessMask = src_access;
+			barrier.dstStageMask = dst_stage;
+			barrier.dstAccessMask = dst_access;
+			VkDependencyInfo dependency{};
+			dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+			dependency.memoryBarrierCount = 1;
+			dependency.pMemoryBarriers = &barrier;
+			vkCmdPipelineBarrier2(command, &dependency);
+		}
+
+		[[nodiscard]] std::pair<std::uint32_t, std::uint32_t> cover_level_size(std::uint32_t index, std::uint32_t width,
+																			   std::uint32_t height) {
+			const std::uint32_t shift = std::min(index + 1U, 31U);
+			const auto halve = [shift](std::uint32_t length) {
+				const std::uint64_t up =
+					(static_cast<std::uint64_t>(length) + (static_cast<std::uint64_t>(1) << shift) - 1U) >> shift;
+				return std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::max<std::uint64_t>(up, 1)));
+			};
+			return {halve(width), halve(height)};
+		}
+
+		[[nodiscard]] std::uint32_t cover_levels_over(std::uint32_t width, std::uint32_t height) {
+			std::uint32_t levels = 1;
+			while (cover_level_size(levels - 1U, width, height) != std::pair(1U, 1U) && levels < 32U) {
+				++levels;
+			}
+			return levels;
+		}
+
 		/// one full-screen triangle pipeline of the sky-visibility passes.
 		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>>
 		screen_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule shader, const char* fragment,
@@ -906,6 +1059,43 @@ namespace colby::engine {
 		VmaBuffer places_buffer;
 		VmaBuffer joints_buffer;
 		std::size_t joint_count = 0;
+		VmaBuffer instances_buffer;
+		VmaBuffer cover_reaches;
+		VmaBuffer cover_kept;
+		VmaBuffer cover_compacted;
+		VmaBuffer cover_commands;
+		VmaBuffer cover_tally;
+		VmaBuffer cover_chunks;
+		VmaBuffer cover_tuning;
+		VmaImage cover_pyramid;
+		std::vector<detail::UniqueHandle<VkImageView>> cover_level_views;
+		detail::UniqueHandle<VkImageView> cover_all_view;
+		std::vector<VmaBuffer> cover_level_numbers;
+		detail::UniqueHandle<VkShaderModule> cover_shader;
+		detail::UniqueHandle<VkDescriptorSetLayout> cover_first_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> cover_next_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> cover_lists_layout;
+		detail::UniqueHandle<VkPipelineLayout> cover_first_pipeline_layout;
+		detail::UniqueHandle<VkPipelineLayout> cover_next_pipeline_layout;
+		detail::UniqueHandle<VkPipelineLayout> cover_lists_pipeline_layout;
+		detail::UniqueHandle<VkPipeline> cover_first_pipeline;
+		detail::UniqueHandle<VkPipeline> cover_next_pipeline;
+		detail::UniqueHandle<VkPipeline> cover_test_pipeline;
+		detail::UniqueHandle<VkPipeline> cover_count_pipeline;
+		detail::UniqueHandle<VkPipeline> cover_gather_pipeline;
+		detail::UniqueHandle<VkPipeline> cover_compact_pipeline;
+		VkDescriptorSet cover_first_set = VK_NULL_HANDLE;
+		VkDescriptorSet cover_lists_set = VK_NULL_HANDLE;
+		std::vector<VkDescriptorSet> cover_next_sets;
+		std::vector<std::uint32_t> cover_reach_words;
+		std::uint32_t cover_instances = 0;
+		std::uint32_t cover_batch_count = 0;
+		std::uint32_t cover_small_count = 0;
+		std::uint32_t cover_pyramid_levels = 0;
+		bool cover_ready = false;
+		bool cover_pyramid_started = false;
+		bool cover_indirect = false;
+		SceneDrawReadback draw;
 		UploadedTexture decal_atlas;
 		UploadedTexture environment;
 		UploadedTexture split;
@@ -926,8 +1116,10 @@ namespace colby::engine {
 		detail::UniqueHandle<VkShaderModule> shader;
 		detail::UniqueHandle<VkPipeline> opaque_pipeline;
 		detail::UniqueHandle<VkPipeline> masked_pipeline;
+		detail::UniqueHandle<VkPipeline> blended_pipeline;
 		detail::UniqueHandle<VkPipeline> skinned_opaque_pipeline;
 		detail::UniqueHandle<VkPipeline> skinned_masked_pipeline;
+		detail::UniqueHandle<VkPipeline> skinned_blended_pipeline;
 		detail::UniqueHandle<VkPipeline> prepass_opaque_pipeline;
 		detail::UniqueHandle<VkPipeline> prepass_masked_pipeline;
 		detail::UniqueHandle<VkPipeline> prepass_skinned_opaque_pipeline;
@@ -1229,13 +1421,47 @@ namespace colby::engine {
 			return static_cast<std::uint16_t>(static_cast<std::uint32_t>(bytes[0]) |
 											  (static_cast<std::uint32_t>(bytes[1]) << 8U));
 		}
+
+		/// the first words of one host-visible gpu-written buffer, after the synchronous frame.
+		[[nodiscard]] Result<std::vector<std::uint32_t>> buffer_words(const SceneRenderer::Impl& impl,
+																	  const VmaBuffer& buffer, std::uint32_t count,
+																	  const char* action) {
+			VmaAllocator allocator = impl.gpu->allocator();
+			const std::size_t bytes = static_cast<std::size_t>(count) * 4U;
+			vmaInvalidateAllocation(allocator, buffer.allocation(), 0, bytes);
+			void* mapped = nullptr;
+			if (const VkResult result = vmaMapMemory(allocator, buffer.allocation(), &mapped); result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error(action, result));
+			}
+			std::vector<std::uint32_t> out(count);
+			std::memcpy(out.data(), mapped, bytes);
+			vmaUnmapMemory(allocator, buffer.allocation());
+			return out;
+		}
+
+		/// writes host bytes into one persistently mapped cover buffer.
+		[[nodiscard]] Result<> write_host_buffer(VmaAllocator allocator, const VmaBuffer& buffer, const void* data,
+												 std::size_t bytes, const char* action) {
+			void* mapped = nullptr;
+			if (const VkResult result = vmaMapMemory(allocator, buffer.allocation(), &mapped); result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error(action, result));
+			}
+			std::memcpy(mapped, data, bytes);
+			vmaUnmapMemory(allocator, buffer.allocation());
+			if (const VkResult result = vmaFlushAllocation(allocator, buffer.allocation(), 0, bytes);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error(action, result));
+			}
+			return {};
+		}
+
 	} // namespace
 
-	core::Result<std::unique_ptr<SceneRenderer>> SceneRenderer::create(
+	core::Result<std::unique_ptr<SceneRenderer>> SceneRenderer::create( // NOLINT(readability-function-size)
 		Gpu& gpu, const std::filesystem::path& shader_path, const std::filesystem::path& shadow_shader_path,
 		const std::filesystem::path& occlusion_shader_path, const std::filesystem::path& reflection_shader_path,
 		const std::filesystem::path& haze_shader_path, const std::filesystem::path& focus_shader_path,
-		std::uint32_t width, std::uint32_t height) {
+		const std::filesystem::path& cover_shader_path, std::uint32_t width, std::uint32_t height) {
 		auto impl = std::make_unique<Impl>();
 		impl->gpu = &gpu;
 		impl->width = width;
@@ -1278,6 +1504,46 @@ namespace colby::engine {
 		COLBY_SCENE_TAKE(impl->joints_buffer,
 						 vma_detail::buffer(allocator, nullptr, JOINT_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 											"creating the joints buffer"));
+
+		constexpr std::size_t COVER_THINGS = core::abi::MAX_ENTITIES;
+		COLBY_SCENE_TAKE(impl->instances_buffer,
+						 vma_detail::buffer(allocator, nullptr, COVER_THINGS * COVER_PLACEMENT_BYTES,
+											static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) |
+												static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+											"creating the scene placements buffer"));
+		constexpr auto cover_readback = static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+		COLBY_SCENE_TAKE(
+			impl->cover_reaches,
+			vma_detail::buffer(allocator, nullptr, COVER_THINGS * sizeof(CoverReach),
+							   static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) | cover_readback,
+							   "creating the cover reaches"));
+		COLBY_SCENE_TAKE(
+			impl->cover_kept,
+			vma_detail::buffer(allocator, nullptr, COVER_THINGS * 4U,
+							   static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) | cover_readback,
+							   "creating the cover kept words"));
+		COLBY_SCENE_TAKE(impl->cover_compacted,
+						 vma_detail::buffer(allocator, nullptr, COVER_THINGS * COVER_PLACEMENT_BYTES,
+											static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) |
+												static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT),
+											"creating the compacted cover placements"));
+		COLBY_SCENE_TAKE(impl->cover_commands,
+						 vma_detail::buffer(allocator, nullptr, COVER_THINGS * COVER_COMMAND_SIZE,
+											static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) |
+												static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) |
+												cover_readback,
+											"creating the cover indirect commands"));
+		COLBY_SCENE_TAKE(
+			impl->cover_tally,
+			vma_detail::buffer(allocator, nullptr, 8,
+							   static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) | cover_readback,
+							   "creating the cover tally"));
+		COLBY_SCENE_TAKE(impl->cover_chunks,
+						 vma_detail::buffer(allocator, nullptr, (COVER_THINGS / COVER_CHUNK) * 8U,
+											VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "creating the cover chunks"));
+		COLBY_SCENE_TAKE(impl->cover_tuning,
+						 vma_detail::buffer(allocator, nullptr, sizeof(CoverTuning), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+											"creating the cover tuning"));
 
 		const std::vector<std::uint8_t> zeros8(8, 0);
 		const std::vector<std::uint8_t> zeros4(4, 0);
@@ -1384,6 +1650,12 @@ namespace colby::engine {
 		COLBY_SCENE_TAKE(impl->skinned_masked_pipeline,
 						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_masked",
 									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 1, true));
+		COLBY_SCENE_TAKE(impl->blended_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_blended",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 1, false, true));
+		COLBY_SCENE_TAKE(impl->skinned_blended_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_blended",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 1, true, true));
 		COLBY_SCENE_TAKE(impl->prepass_opaque_pipeline,
 						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_prepass",
 									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 2));
@@ -1598,16 +1870,107 @@ namespace colby::engine {
 						 vma_detail::buffer(allocator, empty_focus_tuning.data(), empty_focus_tuning.size(),
 											VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "creating the focus tuning"));
 
+		const VkShaderStageFlags compute = VK_SHADER_STAGE_COMPUTE_BIT;
+		COLBY_SCENE_TAKE(impl->cover_first_layout,
+						 vkutil::descriptor_layout(device,
+												   {vkutil::binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, compute),
+													vkutil::binding(2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, compute),
+													vkutil::binding(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, compute)},
+												   "creating the cover first layout"));
+		COLBY_SCENE_TAKE(impl->cover_next_layout,
+						 vkutil::descriptor_layout(device,
+												   {vkutil::binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, compute),
+													vkutil::binding(1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, compute),
+													vkutil::binding(3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, compute),
+													vkutil::binding(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, compute)},
+												   "creating the cover next layout"));
+		COLBY_SCENE_TAKE(impl->cover_lists_layout,
+						 vkutil::descriptor_layout(device,
+												   {vkutil::binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, compute),
+													vkutil::binding(5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, compute),
+													vkutil::binding(6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, compute),
+													vkutil::binding(7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, compute),
+													vkutil::binding(8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, compute),
+													vkutil::binding(9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, compute),
+													vkutil::binding(10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, compute),
+													vkutil::binding(11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, compute),
+													vkutil::binding(12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, compute)},
+												   "creating the cover lists layout"));
+		COLBY_SCENE_TAKE(
+			impl->cover_first_pipeline_layout,
+			occlusion_layout({impl->cover_first_layout.get()}, "creating the cover first pipeline layout"));
+		COLBY_SCENE_TAKE(impl->cover_next_pipeline_layout,
+						 occlusion_layout({impl->cover_next_layout.get()}, "creating the cover next pipeline layout"));
+		COLBY_SCENE_TAKE(
+			impl->cover_lists_pipeline_layout,
+			occlusion_layout({impl->cover_lists_layout.get()}, "creating the cover lists pipeline layout"));
+		auto cover_loaded = shader::create_shader_module(device, cover_shader_path);
+		if (!cover_loaded) {
+			return std::unexpected(cover_loaded.error());
+		}
+		impl->cover_shader = vkutil::device_handle<VkShaderModule, vkDestroyShaderModule>(device, *cover_loaded);
+		COLBY_SCENE_TAKE(impl->cover_first_pipeline, compute_pipeline(device, impl->cover_first_pipeline_layout.get(),
+																	  *cover_loaded, "pyramid_first"));
+		COLBY_SCENE_TAKE(impl->cover_next_pipeline, compute_pipeline(device, impl->cover_next_pipeline_layout.get(),
+																	 *cover_loaded, "pyramid_next"));
+		COLBY_SCENE_TAKE(impl->cover_test_pipeline,
+						 compute_pipeline(device, impl->cover_lists_pipeline_layout.get(), *cover_loaded, "test"));
+		COLBY_SCENE_TAKE(impl->cover_count_pipeline,
+						 compute_pipeline(device, impl->cover_lists_pipeline_layout.get(), *cover_loaded, "count"));
+		COLBY_SCENE_TAKE(impl->cover_gather_pipeline,
+						 compute_pipeline(device, impl->cover_lists_pipeline_layout.get(), *cover_loaded, "gather"));
+		COLBY_SCENE_TAKE(impl->cover_compact_pipeline,
+						 compute_pipeline(device, impl->cover_lists_pipeline_layout.get(), *cover_loaded, "compact"));
+
+		const auto power_two = [](std::uint32_t value) {
+			std::uint32_t out = 1;
+			while (out < value) {
+				out <<= 1U;
+			}
+			return out;
+		};
+		const std::uint32_t pyramid_width = power_two(std::max(1U, (width + 1U) / 2U));
+		const std::uint32_t pyramid_height = power_two(std::max(1U, (height + 1U) / 2U));
+		const std::uint32_t pyramid_side = std::max(pyramid_width, pyramid_height);
+		impl->cover_pyramid_levels = pyramid_side == 0 ? 1 : 32U - std::countl_zero(pyramid_side);
+		(void)cover_levels_over(width, height);
+		COLBY_SCENE_TAKE(impl->cover_pyramid,
+						 vma_detail::image(allocator, pyramid_width, pyramid_height, VK_FORMAT_R32_SFLOAT,
+										   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_STORAGE_BIT) |
+											   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
+											   static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+										   "creating the cover pyramid", impl->cover_pyramid_levels));
+		for (std::uint32_t level = 0; level < impl->cover_pyramid_levels; ++level) {
+			auto view = mip_view(device, impl->cover_pyramid.get(), VK_FORMAT_R32_SFLOAT, level);
+			if (!view) {
+				return std::unexpected(view.error());
+			}
+			impl->cover_level_views.push_back(std::move(*view));
+		}
+		COLBY_SCENE_TAKE(impl->cover_all_view, vma_detail::view(device, impl->cover_pyramid.get(), VK_FORMAT_R32_SFLOAT,
+																VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D,
+																impl->cover_pyramid_levels));
+		for (std::uint32_t level = 1; level < impl->cover_pyramid_levels; ++level) {
+			const CoverLevel number{.index = level, .spare = {0, 0, 0}};
+			auto held = vma_detail::buffer(allocator, &number, sizeof(number), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+										   "creating a cover level number");
+			if (!held) {
+				return std::unexpected(held.error());
+			}
+			impl->cover_level_numbers.push_back(std::move(*held));
+		}
+
 		const std::array pool_sizes{
-			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 128},
-			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 8},
+			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 192},
+			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 256},
 			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 512},
+			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 64},
 			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 256},
 		};
 		VkDescriptorPoolCreateInfo pool_info{};
 		pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 		pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-		pool_info.maxSets = 160;
+		pool_info.maxSets = 256;
 		pool_info.poolSizeCount = static_cast<std::uint32_t>(pool_sizes.size());
 		pool_info.pPoolSizes = pool_sizes.data();
 		VkDescriptorPool held_pool = VK_NULL_HANDLE;
@@ -1681,6 +2044,60 @@ namespace colby::engine {
 										impl->focus_tuning.get(), sizeof(FocusTuning));
 		vkutil::write_image_descriptor(device, impl->focus_depth_set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
 									   impl->depth_view.get(), VK_NULL_HANDLE);
+
+		std::vector<VkDescriptorSetLayout> cover_layouts{
+			impl->cover_first_layout.get(),
+			impl->cover_lists_layout.get(),
+		};
+		for (std::uint32_t level = 1; level < impl->cover_pyramid_levels; ++level) {
+			cover_layouts.push_back(impl->cover_next_layout.get());
+		}
+		auto cover_sets =
+			vkutil::descriptor_sets(device, impl->descriptor_pool.get(), cover_layouts, "allocating the cover sets");
+		if (!cover_sets) {
+			return std::unexpected(cover_sets.error());
+		}
+		impl->cover_first_set = (*cover_sets)[0];
+		impl->cover_lists_set = (*cover_sets)[1];
+		for (std::size_t index = 2; index < cover_sets->size(); ++index) {
+			impl->cover_next_sets.push_back((*cover_sets)[index]);
+		}
+		vkutil::write_buffer_descriptor(device, impl->cover_first_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+										impl->cover_tuning.get(), sizeof(CoverTuning));
+		vkutil::write_image_descriptor(device, impl->cover_first_set, 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+									   impl->cover_level_views[0].get(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL);
+		for (std::uint32_t level = 1; level < impl->cover_pyramid_levels; ++level) {
+			VkDescriptorSet set = impl->cover_next_sets[level - 1U];
+			vkutil::write_buffer_descriptor(device, set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, impl->cover_tuning.get(),
+											sizeof(CoverTuning));
+			vkutil::write_buffer_descriptor(device, set, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+											impl->cover_level_numbers[level - 1U].get(), sizeof(CoverLevel));
+			vkutil::write_image_descriptor(device, set, 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl->cover_level_views[level - 1U].get(), VK_NULL_HANDLE,
+										   VK_IMAGE_LAYOUT_GENERAL);
+			vkutil::write_image_descriptor(device, set, 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+										   impl->cover_level_views[level].get(), VK_NULL_HANDLE,
+										   VK_IMAGE_LAYOUT_GENERAL);
+		}
+		vkutil::write_buffer_descriptor(device, impl->cover_lists_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+										impl->cover_tuning.get(), sizeof(CoverTuning));
+		vkutil::write_image_descriptor(device, impl->cover_lists_set, 5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+									   impl->cover_all_view.get(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL);
+		vkutil::write_buffer_descriptor(device, impl->cover_lists_set, 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+										impl->cover_reaches.get(), core::abi::MAX_ENTITIES * sizeof(CoverReach));
+		vkutil::write_buffer_descriptor(device, impl->cover_lists_set, 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+										impl->cover_kept.get(), core::abi::MAX_ENTITIES * 4U);
+		vkutil::write_buffer_descriptor(device, impl->cover_lists_set, 8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+										impl->instances_buffer.get(), core::abi::MAX_ENTITIES * COVER_PLACEMENT_BYTES);
+		vkutil::write_buffer_descriptor(device, impl->cover_lists_set, 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+										impl->cover_compacted.get(), core::abi::MAX_ENTITIES * COVER_PLACEMENT_BYTES);
+		vkutil::write_buffer_descriptor(device, impl->cover_lists_set, 10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+										impl->cover_commands.get(), core::abi::MAX_ENTITIES * COVER_COMMAND_SIZE);
+		vkutil::write_buffer_descriptor(device, impl->cover_lists_set, 11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+										impl->cover_tally.get(), 8);
+		vkutil::write_buffer_descriptor(device, impl->cover_lists_set, 12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+										impl->cover_chunks.get(), (core::abi::MAX_ENTITIES / COVER_CHUNK) * 8U);
+		impl->cover_ready = true;
 		// NOLINTNEXTLINE(clang-analyzer-core.StackAddressEscape)
 		return std::unique_ptr<SceneRenderer>(new SceneRenderer(std::move(impl)));
 	}
@@ -1712,6 +2129,7 @@ namespace colby::engine {
 				indices.insert(indices.end(), level.indices.begin(), level.indices.end());
 				const auto end = static_cast<std::uint32_t>(std::min<std::size_t>(indices.size(), UINT32_MAX));
 				uploaded.levels.push_back(LevelRun{.first = first, .count = end - first, .error = level.error});
+				uploaded.errors.push_back(level.error);
 			}
 			COLBY_SCENE_TAKE(uploaded.vertices,
 							 data_buffer(allocator, data.vertices.data(),
@@ -1853,7 +2271,7 @@ namespace colby::engine {
 		const Mat4 projection = scene.camera.view_projection(aspect);
 		const auto view_projection = columns(projection);
 		const auto inverse_view_projection = columns(core::detail::glam_mat4_inverse(projection));
-		std::ranges::copy(view_projection, globals.view_projection);
+		std::ranges::copy(view_projection, globals.view_projection.data());
 		std::ranges::copy(inverse_view_projection, globals.inverse_view_projection);
 		globals.light[0] = scene.light.x;
 		globals.light[1] = scene.light.y;
@@ -2138,9 +2556,32 @@ namespace colby::engine {
 		}
 		JointsFrame joints;
 		joints.begin(poses == nullptr ? 0 : poses->slots());
+		const auto held_strength = [](float asked) {
+			if (std::isnan(asked)) {
+				return 1.0F;
+			}
+			return std::clamp(asked, 0.0F, 1.0F);
+		};
+		const float occlusion_strength = held_strength(scene.occlusion_strength);
+		const float reflection_strength = held_strength(scene.reflection_strength);
+		const bool occluding = scene.occlusion && occlusion_strength > 0.0F;
+		const bool reflecting = scene.reflections && reflection_strength > 0.0F;
+		const bool preparing = occluding || reflecting;
+		const bool cover_asking = scene.cover && preparing && impl.cover_ready;
+		const std::optional<float> cover_small_under =
+			cover_asking && scene.cover_size > 0.0F && std::isfinite(scene.cover_size) ?
+				std::optional(scene.cover_size) :
+				std::nullopt;
+		const detail_lod::Eye detail_eye = detail_lod::Eye::create(
+			scene.camera.position, scene.camera.projection(aspect), impl.height, scene.detail_threshold);
+		const auto level_for = [&](const GpuMesh& mesh, const Placed& placed, const core::abi::Transform& transform) {
+			const float size = core::detail::glam_max_element(core::detail::glam_abs(transform.scale));
+			return detail_lod::level_byte(detail_eye.level(detail_box(placed), size, mesh.errors));
+		};
 
 		// cull, flatten and batch in the sorted-key order of the rust scene.
 		std::vector<Placement> staged;
+		std::vector<Placed> staged_boxes;
 		std::vector<Ordered> order;
 		for (std::size_t index = 0; index < scene.entities.size(); ++index) {
 			const SceneEntity& entity = scene.entities[index];
@@ -2196,18 +2637,28 @@ namespace colby::engine {
 			placement.skin[1] = joint_run[1];
 			placement.skin[2] = entity.takes_decals ? 0U : 1U;
 			staged.push_back(placement);
+			staged_boxes.push_back(placed);
+			const auto level = static_cast<std::uint32_t>(level_for(mesh, placed, entity.transform));
+			const bool alpha = surface.blend == Blend::Alpha;
+			const float towards = core::detail::glam_dot(placed.center - scene.camera.position, forward);
 			order.push_back(Ordered{
-				.pass = static_cast<std::uint8_t>(surface.blend == Blend::Alpha ? 1U : 0U),
-				.depth = 0,
+				.pass = static_cast<std::uint8_t>(alpha ? 1U : 0U),
+				.depth = alpha ? -grain(towards) : 0,
 				.mesh = static_cast<std::uint32_t>(mesh_slot),
-				.level = 0,
+				.level = static_cast<std::uint8_t>(level),
 				.material = static_cast<std::uint32_t>(material_slot),
 				.ambient = 0,
-				.small = false,
+				.small = !alpha && !entity.covers && cover_small_under.has_value() &&
+						 detail_eye.under(detail_box(placed), *cover_small_under),
 				.entity = index,
 				.blend = surface.blend,
 				.at = at,
 			});
+		}
+		if (!std::ranges::any_of(order, [](const Ordered& entry) { return entry.pass == 0 && !entry.small; })) {
+			for (Ordered& entry : order) {
+				entry.small = false;
+			}
 		}
 		std::ranges::sort(order, [](const Ordered& one, const Ordered& two) {
 			return std::tuple(one.pass, one.depth, one.mesh, one.level, one.material, one.ambient, one.small,
@@ -2243,6 +2694,13 @@ namespace colby::engine {
 			}
 			const Mat4 model = entity.transform.matrix();
 			const auto joint_run = joints.take(poses, skeletons, entity.renderable.pose, scene.pose_interpolation);
+			Placed caster_box = placed_of(mesh.bounds_center, mesh.bounds_half, model);
+			if (mesh.skinned() && joint_run[1] != 0) {
+				if (const auto posed = posed_bounds(mesh.bones, joints.run(joint_run))) {
+					caster_box = placed_of(posed->center, posed->half, model);
+				}
+			}
+			const auto caster_level = static_cast<std::uint32_t>(level_for(mesh, caster_box, entity.transform));
 			const Vec3 normal = normal_scale(entity.transform.scale);
 			const Vec3 tint = entity.renderable.color * surface.base_color;
 			Placement placement;
@@ -2268,7 +2726,7 @@ namespace colby::engine {
 				.pass = 0,
 				.depth = 0,
 				.mesh = static_cast<std::uint32_t>(mesh_slot),
-				.level = 0,
+				.level = static_cast<std::uint8_t>(caster_level),
 				.material = static_cast<std::uint32_t>(material_slot),
 				.ambient = 0,
 				.small = false,
@@ -2298,6 +2756,7 @@ namespace colby::engine {
 					.count = 1,
 					.level = static_cast<std::uint8_t>(entry.level),
 					.blend = entry.blend,
+					.small = entry.small,
 				});
 			}
 		}
@@ -2305,6 +2764,8 @@ namespace colby::engine {
 		std::vector<Placement> placements;
 		std::vector<Batch> batches;
 		std::vector<Batch> blended;
+		impl.draw = {};
+		std::vector<CoverReach> reaches;
 		for (const Ordered& entry : order) {
 			if (entry.at >= staged.size()) {
 				continue;
@@ -2313,7 +2774,7 @@ namespace colby::engine {
 			const auto first = static_cast<std::uint32_t>(placements.size());
 			placements.push_back(staged[entry.at]);
 			if (!list.empty() && list.back().mesh == entry.mesh && list.back().material == entry.material &&
-				list.back().level == static_cast<std::uint8_t>(entry.level)) {
+				list.back().level == static_cast<std::uint8_t>(entry.level) && list.back().small == entry.small) {
 				list.back().count += 1;
 			} else {
 				list.push_back(Batch{
@@ -2323,9 +2784,82 @@ namespace colby::engine {
 					.count = 1,
 					.level = static_cast<std::uint8_t>(entry.level),
 					.blend = entry.blend,
+					.small = entry.small,
 				});
 			}
+			const GpuMesh& reach_mesh = impl.meshes[entry.mesh];
+			std::uint32_t index_count = reach_mesh.index_count;
+			if (entry.level > 0 && static_cast<std::size_t>(entry.level - 1) < reach_mesh.levels.size()) {
+				index_count = reach_mesh.levels[entry.level - 1].count;
+			}
+			const Placed& box = staged_boxes[entry.at];
+			CoverReach reach{};
+			reach.center[0] = box.center.x;
+			reach.center[1] = box.center.y;
+			reach.center[2] = box.center.z;
+			reach.batch = static_cast<std::uint32_t>(entry.blend == Blend::Alpha ? batches.size() + list.size() - 1U :
+																				   list.size() - 1U);
+			reach.x[0] = box.edges[0].x;
+			reach.x[1] = box.edges[0].y;
+			reach.x[2] = box.edges[0].z;
+			reach.first = list.back().first;
+			reach.y[0] = box.edges[1].x;
+			reach.y[1] = box.edges[1].y;
+			reach.y[2] = box.edges[1].z;
+			reach.triangles = index_count / 3U;
+			reach.z[0] = box.edges[2].x;
+			reach.z[1] = box.edges[2].y;
+			reach.z[2] = box.edges[2].z;
+			reaches.push_back(reach);
 		}
+
+		std::vector<std::uint32_t> command_words;
+		for (const std::vector<Batch>* list : {&batches, &blended}) {
+			for (const Batch& batch : *list) {
+				const GpuMesh& mesh = impl.meshes[batch.mesh];
+				std::uint32_t first_index = 0;
+				std::uint32_t index_count = mesh.index_count;
+				if (batch.level > 0 && static_cast<std::size_t>(batch.level - 1) < mesh.levels.size()) {
+					const LevelRun& run = mesh.levels[batch.level - 1];
+					first_index = run.first;
+					index_count = run.count;
+				}
+				command_words.insert(command_words.end(), {index_count, 0U, first_index, 0U, 0U});
+			}
+		}
+
+		const auto readback_of = [&](const std::vector<Batch>& list) {
+			std::vector<SceneBatchReadback> out;
+			out.reserve(list.size());
+			for (const Batch& batch : list) {
+				SceneBatchReadback held{
+					.mesh = static_cast<std::uint32_t>(batch.mesh),
+					.material = static_cast<std::uint32_t>(batch.material),
+					.first = batch.first,
+					.count = batch.count,
+					.first_index = 0,
+					.index_count = 0,
+					.level = batch.level,
+					.blend = batch.blend,
+					.skinned = false,
+				};
+				if (batch.mesh < impl.meshes.size()) {
+					const GpuMesh& mesh = impl.meshes[batch.mesh];
+					held.index_count = mesh.index_count;
+					held.skinned = mesh.skinned();
+					if (batch.level > 0 && static_cast<std::size_t>(batch.level - 1) < mesh.levels.size()) {
+						const LevelRun& run = mesh.levels[batch.level - 1];
+						held.first_index = run.first;
+						held.index_count = run.count;
+					}
+				}
+				out.push_back(held);
+			}
+			return out;
+		};
+		impl.draw.solid = readback_of(batches);
+		impl.draw.blended = readback_of(blended);
+		impl.draw.shadow = readback_of(shadow_batches);
 
 		VmaBuffer instances;
 		if (!placements.empty()) {
@@ -2335,6 +2869,12 @@ namespace colby::engine {
 				return std::unexpected(created.error());
 			}
 			instances = std::move(*created);
+			if (auto written =
+					write_host_buffer(allocator, impl.instances_buffer, placements.data(),
+									  placements.size() * sizeof(Placement), "writing the placements buffer");
+				!written) {
+				return std::unexpected(written.error());
+			}
 		}
 
 		VmaBuffer shadow_instances;
@@ -2346,6 +2886,49 @@ namespace colby::engine {
 				return std::unexpected(created.error());
 			}
 			shadow_instances = std::move(*created);
+		}
+
+		const bool cover_asked = cover_asking && preparing && !reaches.empty();
+		impl.cover_instances = cover_asked ? static_cast<std::uint32_t>(reaches.size()) : 0;
+		impl.cover_batch_count = cover_asked ? static_cast<std::uint32_t>(batches.size() + blended.size()) : 0;
+		impl.cover_small_count =
+			static_cast<std::uint32_t>(std::ranges::count_if(order, [](const Ordered& entry) { return entry.small; }));
+		impl.cover_reach_words.clear();
+		impl.cover_indirect = false;
+		if (cover_asked) {
+			if (auto written = write_host_buffer(allocator, impl.cover_reaches, reaches.data(),
+												 reaches.size() * sizeof(CoverReach), "writing the cover reaches");
+				!written) {
+				return std::unexpected(written.error());
+			}
+			if (!command_words.empty()) {
+				if (auto written = write_host_buffer(allocator, impl.cover_commands, command_words.data(),
+													 command_words.size() * 4U, "writing the cover commands");
+					!written) {
+					return std::unexpected(written.error());
+				}
+			}
+			const std::array<std::uint32_t, 2> zero_tally{};
+			if (auto written =
+					write_host_buffer(allocator, impl.cover_tally, zero_tally.data(), 8U, "zeroing the cover tally");
+				!written) {
+				return std::unexpected(written.error());
+			}
+			for (const CoverReach& reach : reaches) {
+				const auto* words = reinterpret_cast<const std::uint32_t*>(&reach);
+				impl.cover_reach_words.insert(impl.cover_reach_words.end(), words, words + 16U);
+			}
+			CoverTuning tuning{};
+			std::ranges::copy(view_projection, tuning.view_projection.data());
+			tuning.rect[2] = static_cast<float>(impl.width);
+			tuning.rect[3] = static_cast<float>(impl.height);
+			tuning.counts[0] = impl.cover_instances;
+			tuning.counts[1] = cover_levels_over(impl.width, impl.height);
+			if (auto written = write_host_buffer(allocator, impl.cover_tuning, &tuning, sizeof(tuning),
+												 "writing the cover tuning");
+				!written) {
+				return std::unexpected(written.error());
+			}
 		}
 
 		impl.joint_count = joints.gathered().size();
@@ -2367,17 +2950,6 @@ namespace colby::engine {
 			vmaUnmapMemory(allocator, impl.joints_buffer.allocation());
 		}
 
-		const auto held_strength = [](float asked) {
-			if (std::isnan(asked)) {
-				return 1.0F;
-			}
-			return std::clamp(asked, 0.0F, 1.0F);
-		};
-		const float occlusion_strength = held_strength(scene.occlusion_strength);
-		const float reflection_strength = held_strength(scene.reflection_strength);
-		const bool occluding = scene.occlusion && occlusion_strength > 0.0F;
-		const bool reflecting = scene.reflections && reflection_strength > 0.0F;
-		const bool preparing = occluding || reflecting;
 		if (preparing && !impl.prepass_created) {
 			const VkImageUsageFlags color_usage = static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
 												  static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) |
@@ -2404,6 +2976,9 @@ namespace colby::engine {
 			COLBY_SCENE_TAKE(impl.prepass_material_view,
 							 vma_detail::view(device, impl.prepass_material.get(), VK_FORMAT_R16G16B16A16_SFLOAT,
 											  VK_IMAGE_ASPECT_COLOR_BIT));
+			vkutil::write_image_descriptor(device, impl.cover_first_set, 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.prepass_depth_view.get(), VK_NULL_HANDLE,
+										   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 			impl.prepass_created = true;
 			impl.prepass_started = false;
 		}
@@ -2878,6 +3453,78 @@ namespace colby::engine {
 			}
 			impl.maps->record_sample_transition(impl.command);
 		}
+		const auto main_pipeline_of = [&](const Batch& batch, const GpuMesh& mesh) {
+			if (mesh.skinned()) {
+				if (batch.blend == Blend::Alpha) {
+					return impl.skinned_blended_pipeline.get();
+				}
+				return batch.blend == Blend::Mask ? impl.skinned_masked_pipeline.get() :
+													impl.skinned_opaque_pipeline.get();
+			}
+			if (batch.blend == Blend::Alpha) {
+				return impl.blended_pipeline.get();
+			}
+			return batch.blend == Blend::Mask ? impl.masked_pipeline.get() : impl.opaque_pipeline.get();
+		};
+		const auto prepass_pipeline_of = [&](const Batch& batch, const GpuMesh& mesh) {
+			if (mesh.skinned()) {
+				return batch.blend == Blend::Mask ? impl.prepass_skinned_masked_pipeline.get() :
+													impl.prepass_skinned_opaque_pipeline.get();
+			}
+			return batch.blend == Blend::Mask ? impl.prepass_masked_pipeline.get() : impl.prepass_opaque_pipeline.get();
+		};
+		/// one batch list through its own placements or through the cover pass's compacted run.
+		const auto draw_batch_list = [&](const std::vector<Batch>& list, int small_only, bool indirect,
+										 std::size_t command_offset, auto&& pipeline_of) {
+			VkPipeline bound_pipeline = VK_NULL_HANDLE;
+			for (std::size_t index = 0; index < list.size(); ++index) {
+				const Batch& batch = list[index];
+				if ((small_only == 0 && batch.small) || (small_only == 1 && !batch.small) ||
+					batch.mesh >= impl.meshes.size() || batch.material >= impl.materials.size()) {
+					continue;
+				}
+				const GpuMesh& mesh = impl.meshes[batch.mesh];
+				const GpuMaterial& material = impl.materials[batch.material];
+				VkPipeline pipeline = pipeline_of(batch, mesh);
+				if (pipeline == VK_NULL_HANDLE) {
+					continue;
+				}
+				if (pipeline != bound_pipeline) {
+					vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+					bound_pipeline = pipeline;
+				}
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 1, 1,
+										&material.set, 0, nullptr);
+				const VkDeviceSize zero = 0;
+				VkBuffer vertices = mesh.vertices.get();
+				vkCmdBindVertexBuffers(impl.command, 0, 1, &vertices, &zero);
+				VkBuffer instance_buffer = indirect ? impl.cover_compacted.get() : instances.get();
+				const VkDeviceSize instance_offset = indirect ? batch.first * sizeof(Placement) : 0;
+				vkCmdBindVertexBuffers(impl.command, 1, 1, &instance_buffer, &instance_offset);
+				VkBuffer paint = mesh.paint.get() != VK_NULL_HANDLE ? mesh.paint.get() : impl.plain_buffer.get();
+				vkCmdBindVertexBuffers(impl.command, 2, 1, &paint, &zero);
+				if (mesh.skinned()) {
+					VkBuffer skin = mesh.skin.get();
+					vkCmdBindVertexBuffers(impl.command, 3, 1, &skin, &zero);
+				}
+				vkCmdBindIndexBuffer(impl.command, mesh.indices.get(), 0, VK_INDEX_TYPE_UINT32);
+				if (indirect) {
+					const VkDeviceSize command_at = (command_offset + index) * COVER_COMMAND_SIZE;
+					vkCmdDrawIndexedIndirect(impl.command, impl.cover_commands.get(), command_at, 1,
+											 COVER_COMMAND_SIZE);
+					continue;
+				}
+				std::uint32_t first_index = 0;
+				std::uint32_t index_count = mesh.index_count;
+				if (batch.level > 0 && static_cast<std::size_t>(batch.level - 1) < mesh.levels.size()) {
+					const LevelRun& run = mesh.levels[batch.level - 1];
+					first_index = run.first;
+					index_count = run.count;
+				}
+				vkCmdDrawIndexed(impl.command, index_count, batch.count, first_index, 0, batch.first);
+			}
+		};
+
 		if (preparing) {
 			const VkImageLayout before =
 				impl.prepass_started ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
@@ -2894,83 +3541,122 @@ namespace colby::engine {
 								  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, before_stage, before_access,
 								  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
 								  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-			std::array<VkRenderingAttachmentInfo, 2> prepass_colors{};
-			for (std::size_t index = 0; index < prepass_colors.size(); ++index) {
-				prepass_colors[index].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-				prepass_colors[index].imageView =
-					index == 0 ? impl.prepass_surfaces_view.get() : impl.prepass_material_view.get();
-				prepass_colors[index].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-				prepass_colors[index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-				prepass_colors[index].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-			}
-			VkRenderingAttachmentInfo prepass_depth{};
-			prepass_depth.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-			prepass_depth.imageView = impl.prepass_depth_view.get();
-			prepass_depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-			prepass_depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-			prepass_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-			prepass_depth.clearValue.depthStencil.depth = 1.0F;
-			VkRenderingInfo prepass_pass{};
-			prepass_pass.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-			prepass_pass.renderArea = {
-				.offset = {.x = 0, .y = 0},
-				.extent = {.width = impl.width, .height = impl.height},
-			};
-			prepass_pass.layerCount = 1;
-			prepass_pass.colorAttachmentCount = static_cast<std::uint32_t>(prepass_colors.size());
-			prepass_pass.pColorAttachments = prepass_colors.data();
-			prepass_pass.pDepthAttachment = &prepass_depth;
-			vkCmdBeginRendering(impl.command, &prepass_pass);
-			vkutil::full_viewport(impl.command, impl.width, impl.height);
-			vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 0, 1,
-									&impl.frame_set, 0, nullptr);
-			VkDescriptorSet shadow_set = impl.maps->sample_set();
-			vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 2, 1,
-									&shadow_set, 0, nullptr);
-			vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 3, 1,
-									&impl.joints_set, 0, nullptr);
-			if (instances.get() != VK_NULL_HANDLE) {
-				const VkDeviceSize zero = 0;
-				VkBuffer instance_buffer = instances.get();
-				vkCmdBindVertexBuffers(impl.command, 1, 1, &instance_buffer, &zero);
-			}
-			VkPipeline prepared_pipeline = VK_NULL_HANDLE;
-			for (const Batch& batch : batches) {
-				if (batch.mesh >= impl.meshes.size() || batch.material >= impl.materials.size()) {
-					continue;
+			const bool split_small = cover_asked && impl.cover_small_count != 0;
+			const auto begin_prepass = [&](VkAttachmentLoadOp load) {
+				std::array<VkRenderingAttachmentInfo, 2> prepass_colors{};
+				for (std::size_t color_index = 0; color_index < prepass_colors.size(); ++color_index) {
+					prepass_colors[color_index].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+					prepass_colors[color_index].imageView =
+						color_index == 0 ? impl.prepass_surfaces_view.get() : impl.prepass_material_view.get();
+					prepass_colors[color_index].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+					prepass_colors[color_index].loadOp = load;
+					prepass_colors[color_index].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 				}
-				const GpuMesh& mesh = impl.meshes[batch.mesh];
-				const GpuMaterial& material = impl.materials[batch.material];
-				VkPipeline pipeline = VK_NULL_HANDLE;
-				if (mesh.skinned()) {
-					pipeline = batch.blend == Blend::Mask ? impl.prepass_skinned_masked_pipeline.get() :
-															impl.prepass_skinned_opaque_pipeline.get();
-				} else {
-					pipeline = batch.blend == Blend::Mask ? impl.prepass_masked_pipeline.get() :
-															impl.prepass_opaque_pipeline.get();
-				}
-				if (pipeline != prepared_pipeline) {
-					vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-					prepared_pipeline = pipeline;
-				}
-				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 1, 1,
-										&material.set, 0, nullptr);
-				const std::array vertex_buffers{
-					mesh.vertices.get(),
-					instances.get(),
-					mesh.paint.get() != VK_NULL_HANDLE ? mesh.paint.get() : impl.plain_buffer.get(),
-					mesh.skin.get(),
+				VkRenderingAttachmentInfo prepass_depth{};
+				prepass_depth.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+				prepass_depth.imageView = impl.prepass_depth_view.get();
+				prepass_depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+				prepass_depth.loadOp = load;
+				prepass_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+				prepass_depth.clearValue.depthStencil.depth = 1.0F;
+				VkRenderingInfo prepass_pass{};
+				prepass_pass.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+				prepass_pass.renderArea = {
+					.offset = {.x = 0, .y = 0},
+					.extent = {.width = impl.width, .height = impl.height},
 				};
-				const std::array<VkDeviceSize, 4> offsets{0, 0, 0, 0};
-				vkCmdBindVertexBuffers(impl.command, 0, 1, vertex_buffers.data(), offsets.data());
-				vkCmdBindVertexBuffers(impl.command, 2, 1, &vertex_buffers[2], &offsets[2]);
-				if (mesh.skinned()) {
-					vkCmdBindVertexBuffers(impl.command, 3, 1, &vertex_buffers[3], &offsets[3]);
-				}
-				vkCmdBindIndexBuffer(impl.command, mesh.indices.get(), 0, VK_INDEX_TYPE_UINT32);
-				vkCmdDrawIndexed(impl.command, mesh.index_count, batch.count, 0, 0, batch.first);
-			}
+				prepass_pass.layerCount = 1;
+				prepass_pass.colorAttachmentCount = static_cast<std::uint32_t>(prepass_colors.size());
+				prepass_pass.pColorAttachments = prepass_colors.data();
+				prepass_pass.pDepthAttachment = &prepass_depth;
+				vkCmdBeginRendering(impl.command, &prepass_pass);
+				vkutil::full_viewport(impl.command, impl.width, impl.height);
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 0, 1,
+										&impl.frame_set, 0, nullptr);
+				VkDescriptorSet shadows = impl.maps->sample_set();
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 2, 1,
+										&shadows, 0, nullptr);
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 3, 1,
+										&impl.joints_set, 0, nullptr);
+			};
+
+			begin_prepass(VK_ATTACHMENT_LOAD_OP_CLEAR);
+			draw_batch_list(batches, 0, false, 0, prepass_pipeline_of);
 			vkCmdEndRendering(impl.command);
+
+			if (cover_asked) {
+				vkutil::image_barrier(
+					impl.command, impl.prepass_depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT,
+					VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+					VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+					VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+				if (!impl.cover_pyramid_started) {
+					vkutil::image_barrier(impl.command, impl.cover_pyramid.get(), VK_IMAGE_ASPECT_COLOR_BIT,
+										  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+										  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+										  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+										  impl.cover_pyramid_levels, 1);
+					impl.cover_pyramid_started = true;
+				}
+				const auto dispatch_rows = [](std::uint32_t count, std::uint32_t row) {
+					return (count + row - 1U) / row;
+				};
+				const auto shader_write_to_read = [&] {
+					memory_barrier(impl.command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+								   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+				};
+				const std::uint32_t levels = cover_levels_over(impl.width, impl.height);
+				auto [across, down] = cover_level_size(0, impl.width, impl.height);
+				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_COMPUTE, impl.cover_first_pipeline.get());
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_COMPUTE,
+										impl.cover_first_pipeline_layout.get(), 0, 1, &impl.cover_first_set, 0,
+										nullptr);
+				vkCmdDispatch(impl.command, dispatch_rows(across, COVER_TILE), dispatch_rows(down, COVER_TILE), 1);
+				shader_write_to_read();
+				for (std::uint32_t level = 1; level < levels; ++level) {
+					std::tie(across, down) = cover_level_size(level, impl.width, impl.height);
+					vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_COMPUTE, impl.cover_next_pipeline.get());
+					VkDescriptorSet next_set = impl.cover_next_sets[level - 1U];
+					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_COMPUTE,
+											impl.cover_next_pipeline_layout.get(), 0, 1, &next_set, 0, nullptr);
+					vkCmdDispatch(impl.command, dispatch_rows(across, COVER_TILE), dispatch_rows(down, COVER_TILE), 1);
+					shader_write_to_read();
+				}
+				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_COMPUTE, impl.cover_test_pipeline.get());
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_COMPUTE,
+										impl.cover_lists_pipeline_layout.get(), 0, 1, &impl.cover_lists_set, 0,
+										nullptr);
+				vkCmdDispatch(impl.command, dispatch_rows(impl.cover_instances, COVER_ROW), 1, 1);
+				shader_write_to_read();
+				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_COMPUTE, impl.cover_count_pipeline.get());
+				const std::uint32_t chunk_dispatches =
+					dispatch_rows(dispatch_rows(impl.cover_instances, COVER_CHUNK), COVER_ROW);
+				vkCmdDispatch(impl.command, chunk_dispatches, 1, 1);
+				shader_write_to_read();
+				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_COMPUTE, impl.cover_gather_pipeline.get());
+				vkCmdDispatch(impl.command, chunk_dispatches, 1, 1);
+				shader_write_to_read();
+				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_COMPUTE, impl.cover_compact_pipeline.get());
+				vkCmdDispatch(impl.command, dispatch_rows(impl.cover_instances, COVER_ROW), 1, 1);
+				memory_barrier(impl.command, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+							   static_cast<VkPipelineStageFlags2>(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) |
+								   static_cast<VkPipelineStageFlags2>(VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT),
+							   static_cast<VkAccessFlags2>(VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) |
+								   static_cast<VkAccessFlags2>(VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT));
+				impl.cover_indirect = true;
+
+				if (split_small) {
+					vkutil::image_barrier(
+						impl.command, impl.prepass_depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT,
+						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+						VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+						VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+					begin_prepass(VK_ATTACHMENT_LOAD_OP_LOAD);
+					draw_batch_list(batches, 1, true, 0, prepass_pipeline_of);
+					vkCmdEndRendering(impl.command);
+				}
+			}
+
 			for (VkImage image : {impl.prepass_surfaces.get(), impl.prepass_material.get()}) {
 				vkutil::image_barrier(
 					impl.command, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -2978,14 +3664,18 @@ namespace colby::engine {
 					VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
 					VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 			}
+			const bool depth_already_shader = cover_asked && !split_small;
 			vkutil::image_barrier(impl.command, impl.prepass_depth.get(), VK_IMAGE_ASPECT_DEPTH_BIT,
-								  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-								  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-								  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+								  !depth_already_shader ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL :
+														  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+								  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+								  !depth_already_shader ? VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT :
+														  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+								  !depth_already_shader ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT :
+														  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
 								  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 			impl.prepass_started = true;
 		}
-
 		if (occluding) {
 			const VkImageLayout before =
 				impl.occlusion_started ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3165,48 +3855,8 @@ namespace colby::engine {
 			VkBuffer instance_buffer = instances.get();
 			vkCmdBindVertexBuffers(impl.command, 1, 1, &instance_buffer, &zero);
 		}
-		VkPipeline bound = VK_NULL_HANDLE;
-		for (const Batch& batch : batches) {
-			if (batch.mesh >= impl.meshes.size() || batch.material >= impl.materials.size()) {
-				continue;
-			}
-			const GpuMesh& mesh = impl.meshes[batch.mesh];
-			const GpuMaterial& material = impl.materials[batch.material];
-			VkPipeline pipeline = VK_NULL_HANDLE;
-			if (mesh.skinned()) {
-				pipeline = batch.blend == Blend::Mask ? impl.skinned_masked_pipeline.get() :
-														impl.skinned_opaque_pipeline.get();
-			} else {
-				pipeline = batch.blend == Blend::Mask ? impl.masked_pipeline.get() : impl.opaque_pipeline.get();
-			}
-			if (pipeline != bound) {
-				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-				bound = pipeline;
-			}
-			vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline_layout.get(), 1, 1,
-									&material.set, 0, nullptr);
-			const std::array vertex_buffers{
-				mesh.vertices.get(),
-				instances.get(),
-				mesh.paint.get() != VK_NULL_HANDLE ? mesh.paint.get() : impl.plain_buffer.get(),
-				mesh.skin.get(),
-			};
-			const std::array<VkDeviceSize, 4> offsets{0, 0, 0, 0};
-			vkCmdBindVertexBuffers(impl.command, 0, 1, vertex_buffers.data(), offsets.data());
-			vkCmdBindVertexBuffers(impl.command, 2, 1, &vertex_buffers[2], &offsets[2]);
-			if (mesh.skinned()) {
-				vkCmdBindVertexBuffers(impl.command, 3, 1, &vertex_buffers[3], &offsets[3]);
-			}
-			vkCmdBindIndexBuffer(impl.command, mesh.indices.get(), 0, VK_INDEX_TYPE_UINT32);
-			std::uint32_t first_index = 0;
-			std::uint32_t index_count = mesh.index_count;
-			if (batch.level > 0 && static_cast<std::size_t>(batch.level - 1) < mesh.levels.size()) {
-				const LevelRun& run = mesh.levels[batch.level - 1];
-				first_index = run.first;
-				index_count = run.count;
-			}
-			vkCmdDrawIndexed(impl.command, index_count, batch.count, first_index, 0, batch.first);
-		}
+		draw_batch_list(batches, -1, impl.cover_indirect, 0, main_pipeline_of);
+		draw_batch_list(blended, -1, impl.cover_indirect, batches.size(), main_pipeline_of);
 		vkCmdEndRendering(impl.command);
 
 		if (hazing || focusing) {
@@ -3350,6 +4000,45 @@ namespace colby::engine {
 
 	core::Result<DecalAtlasReadback> SceneRenderer::decal_atlas_readback() const {
 		return copied_decal_atlas(*impl_);
+	}
+
+	SceneDrawReadback SceneRenderer::draw_readback() const {
+		return impl_->draw;
+	}
+
+	core::Result<CoverReadback> SceneRenderer::cover_readback() const {
+		const Impl& impl = *impl_;
+		CoverReadback out{};
+		out.ran = impl.cover_indirect;
+		out.small = impl.cover_small_count;
+		out.batches = impl.cover_batch_count;
+		out.pyramid_levels = cover_levels_over(impl.width, impl.height);
+		if (!out.ran) {
+			return out;
+		}
+		auto tally = buffer_words(impl, impl.cover_tally, 2, "reading the cover tally");
+		if (!tally) {
+			return std::unexpected(tally.error());
+		}
+		out.instances = (*tally)[0];
+		out.triangles = (*tally)[1];
+		auto kept = buffer_words(impl, impl.cover_kept, impl.cover_instances, "reading the cover kept words");
+		if (!kept) {
+			return std::unexpected(kept.error());
+		}
+		out.kept = std::move(*kept);
+		auto commands =
+			buffer_words(impl, impl.cover_commands, impl.cover_batch_count * 5U, "reading the cover commands");
+		if (!commands) {
+			return std::unexpected(commands.error());
+		}
+		out.commands = std::move(*commands);
+		auto reaches = buffer_words(impl, impl.cover_reaches, impl.cover_instances * 16U, "reading the cover reaches");
+		if (!reaches) {
+			return std::unexpected(reaches.error());
+		}
+		out.reaches = std::move(*reaches);
+		return out;
 	}
 
 	core::Result<std::vector<Mat4>> SceneRenderer::joints_readback() const {

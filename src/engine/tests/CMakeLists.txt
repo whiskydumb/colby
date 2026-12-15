@@ -5,6 +5,7 @@ colby_add_doctest(
 	mesh_capture_tests.cpp
 	shadow_tests.cpp
 	decal_tests.cpp
+	detail_tests.cpp
 )
 
 target_compile_definitions(colby_engine_tests PRIVATE COLBY_LOG_TARGET="colby_engine_tests")

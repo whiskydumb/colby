@@ -1,0 +1,24 @@
+scene_detail_numeric version 1
+size 1280 720
+normal
+solid_batches 4
+batch 0 mesh 4 material 3 level 0 first 0 count 1 first_index 0 index_count 36
+batch 1 mesh 4 material 6 level 0 first 1 count 1 first_index 0 index_count 36
+batch 2 mesh 4 material 4 level 1 first 2 count 1 first_index 36 index_count 6
+batch 3 mesh 4 material 5 level 2 first 3 count 1 first_index 42 index_count 3
+shadow_batches 4
+batch 0 mesh 4 material 3 level 0 first 0 count 1 first_index 0 index_count 36
+batch 1 mesh 4 material 6 level 0 first 1 count 1 first_index 0 index_count 36
+batch 2 mesh 4 material 4 level 1 first 2 count 1 first_index 36 index_count 6
+batch 3 mesh 4 material 5 level 2 first 3 count 1 first_index 42 index_count 3
+control_threshold_zero
+solid_batches 4
+batch 0 mesh 4 material 3 level 0 first 0 count 1 first_index 0 index_count 36
+batch 1 mesh 4 material 4 level 0 first 1 count 1 first_index 0 index_count 36
+batch 2 mesh 4 material 5 level 0 first 2 count 1 first_index 0 index_count 36
+batch 3 mesh 4 material 6 level 0 first 3 count 1 first_index 0 index_count 36
+shadow_batches 4
+batch 0 mesh 4 material 3 level 0 first 0 count 1 first_index 0 index_count 36
+batch 1 mesh 4 material 4 level 0 first 1 count 1 first_index 0 index_count 36
+batch 2 mesh 4 material 5 level 0 first 2 count 1 first_index 0 index_count 36
+batch 3 mesh 4 material 6 level 0 first 3 count 1 first_index 0 index_count 36

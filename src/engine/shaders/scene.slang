@@ -889,6 +889,18 @@ float4 fragment_masked(VertexOutput input) : SV_Target {
 	return float4(shade(input, sampled, lit, found_at(input.clip_position.xy)), 1.0);
 }
 
+// the same surface, composited by the hardware rather than cut out. rust's
+// `seen` is one here because the blended pass neither has nor wants a
+// prepass occlusion texture; the color is its lit rgb and the alpha is the
+// albedo's alpha times vertex paint and material opacity.
+[shader("fragment")]
+float4 fragment_blended(VertexOutput input) : SV_Target {
+	float4 sampled = albedo.Sample(surface_sampler, input.uv);
+	float3 color = shade(input, sampled, 1.0, float4(0.0, 0.0, 0.0, 0.0));
+	float alpha = sampled.a * input.paint_alpha * input.tint.a;
+	return float4(color, alpha);
+}
+
 // what the pass before the scene writes for one pixel, into its two targets.
 struct Prepared {
 	[[vk::location(0)]] float4 surface : SV_Target0;

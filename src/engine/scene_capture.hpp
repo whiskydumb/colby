@@ -43,6 +43,15 @@ namespace colby::engine {
 	/// two cubes on a two-bone elbow, the far half bent a quarter turn.
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription skin_scene_description();
 
+	/// crossing translucent panes over opaque and masked controls.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription alpha_scene_description();
+
+	/// one explicitly leveled mesh at controlled distances and scales.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription detail_scene_description();
+
+	/// a covering box, one hidden and one visible small box, and one alpha pane.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription cover_scene_description();
+
 	/// a synchronous one-frame renderer of the whole hdr pipeline.
 	class COLBY_ENGINE_API SceneCapture {
 	public:
@@ -86,6 +95,12 @@ namespace colby::engine {
 
 		/// the joint matrices uploaded for the last frame.
 		[[nodiscard]] core::Result<std::vector<core::Mat4>> joints_readback() const;
+
+		/// the flattened batch metadata of the last frame, for verification harnesses only.
+		[[nodiscard]] SceneDrawReadback draw_readback() const;
+
+		/// the integer outputs of the last frame's gpu cover pass, for verification harnesses only.
+		[[nodiscard]] core::Result<CoverReadback> cover_readback() const;
 
 		struct Impl;
 

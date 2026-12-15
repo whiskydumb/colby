@@ -1,0 +1,6 @@
+scene_alpha_numeric version 1
+size 1280 720
+alpha_batches 3
+batch 0 mesh 1 material 6 level 0 first 3 count 1 first_index 0 index_count 36
+batch 1 mesh 1 material 8 level 0 first 4 count 1 first_index 0 index_count 36
+batch 2 mesh 1 material 7 level 0 first 5 count 1 first_index 0 index_count 36

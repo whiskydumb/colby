@@ -23,6 +23,9 @@ add_test(NAME colby_decal_diff COMMAND colby --decal-diff)
 add_test(NAME colby_haze_diff COMMAND colby --haze-diff)
 add_test(NAME colby_focus_diff COMMAND colby --focus-diff)
 add_test(NAME colby_skin_diff COMMAND colby --skin-diff)
+add_test(NAME colby_alpha_diff COMMAND colby --alpha-diff)
+add_test(NAME colby_detail_diff COMMAND colby --detail-diff)
+add_test(NAME colby_cover_diff COMMAND colby --cover-diff)
 add_test(NAME colby_steps_digest COMMAND colby --steps 120)
 
 set_tests_properties(
@@ -39,6 +42,9 @@ set_tests_properties(
 	colby_haze_diff
 	colby_focus_diff
 	colby_skin_diff
+	colby_alpha_diff
+	colby_detail_diff
+	colby_cover_diff
 	colby_steps_digest
 	PROPERTIES
 		TIMEOUT 30
@@ -56,3 +62,6 @@ set_tests_properties(colby_decal_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOUR
 set_tests_properties(colby_haze_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 set_tests_properties(colby_focus_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 set_tests_properties(colby_skin_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(colby_alpha_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(colby_detail_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(colby_cover_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

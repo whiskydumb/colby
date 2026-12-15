@@ -62,6 +62,28 @@ namespace colby::engine {
 			return held;
 		}
 
+		/// a 4x4 striped translucent texture: color and alpha both vary per texel.
+		[[nodiscard]] TextureData alpha_texture() {
+			TextureData held;
+			held.width = 4;
+			held.height = 4;
+			held.faces = 1;
+			held.texel = Texel::Rgba8Srgb;
+			held.levels.clear();
+			auto& bytes = held.levels.emplace_back();
+			for (std::uint32_t row = 0; row < 4; ++row) {
+				for (std::uint32_t column = 0; column < 4; ++column) {
+					bytes.insert(bytes.end(), {
+												  static_cast<std::uint8_t>(0xC0U + ((row * 13U) % 32U)),
+												  static_cast<std::uint8_t>(0x50U + ((column * 23U) % 80U)),
+												  static_cast<std::uint8_t>(0x30U + (((row + column) * 17U) % 70U)),
+												  static_cast<std::uint8_t>((row + column) % 2U == 0U ? 112U : 224U),
+											  });
+				}
+			}
+			return held;
+		}
+
 		/// the deterministic decal texture of the golden harness, mips independently marked.
 		[[nodiscard]] TextureData decal_texture(std::uint32_t width, std::uint32_t height, bool normals) {
 			TextureData held;
@@ -159,6 +181,7 @@ namespace colby::engine {
 
 	SceneDescription golden_scene_description() {
 		SceneDescription scene;
+		scene.cover = false;
 		scene.light = Vec3(-0.5F, -1.0F, -0.35F);
 		scene.ambient = Vec3(0.22F);
 		scene.clear = Vec3(0.04F, 0.05F, 0.07F);
@@ -483,6 +506,167 @@ namespace colby::engine {
 		return scene;
 	}
 
+	SceneDescription alpha_scene_description() {
+		SceneDescription scene;
+		scene.camera.position = Vec3(0.0F, 1.4F, 5.4F);
+		scene.camera.target = Vec3(0.0F, 0.9F, -0.6F);
+		scene.camera.up = Vec3(0.0F, 1.0F, 0.0F);
+		scene.camera.fov_y = 0.82F;
+		scene.light = Vec3(-0.45F, -1.0F, -0.25F);
+		scene.ambient = Vec3(0.30F);
+		scene.clear = Vec3(0.025F, 0.03F, 0.045F);
+		scene.occlusion = true;
+		scene.occlusion_strength = 1.0F;
+		scene.reflections = true;
+		scene.reflection_strength = 1.0F;
+
+		const auto striped = scene.textures.insert("test/alpha_stripes", alpha_texture());
+		const auto cutout = scene.textures.insert("test/alpha_cutout", cutout_texture());
+		const auto material = [](const Vec3& color, float opacity, float metallic, float roughness) {
+			Material held = Material::DEFAULT;
+			held.base_color = color;
+			held.opacity = opacity;
+			held.metallic = metallic;
+			held.roughness = roughness;
+			return held;
+		};
+		const MaterialId wall =
+			scene.materials.insert("test/alpha_wall", material(Vec3(0.48F, 0.52F, 0.58F), 1.0F, 0.0F, 0.82F));
+		const MaterialId opaque =
+			scene.materials.insert("test/alpha_opaque", material(Vec3(0.85F, 0.55F, 0.16F), 1.0F, 0.0F, 0.55F));
+		Material masked_material = material(Vec3(1.0F), 1.0F, 0.0F, 0.6F);
+		masked_material.blend = Blend::Mask;
+		masked_material.albedo = cutout;
+		const MaterialId masked = scene.materials.insert("test/alpha_masked", masked_material);
+		const MaterialId red =
+			scene.materials.insert("test/alpha_red", material(Vec3(1.0F, 0.04F, 0.02F), 0.42F, 0.65F, 0.08F));
+		if (Material* held = scene.materials.get_mut(red)) {
+			held->blend = Blend::Alpha;
+		}
+		const MaterialId cyan =
+			scene.materials.insert("test/alpha_cyan", material(Vec3(0.03F, 0.72F, 1.0F), 0.55F, 0.8F, 0.05F));
+		if (Material* held = scene.materials.get_mut(cyan)) {
+			held->blend = Blend::Alpha;
+		}
+		Material yellow_material = material(Vec3(1.0F, 0.82F, 0.08F), 0.68F, 0.25F, 0.12F);
+		yellow_material.blend = Blend::Alpha;
+		yellow_material.albedo = striped;
+		const MaterialId yellow = scene.materials.insert("test/alpha_yellow", yellow_material);
+
+		const auto add = [&](MaterialId material_id, const Vec3& position, const Vec3& scale, const Quat& rotation) {
+			Transform transform = Transform::IDENTITY;
+			transform.position = position;
+			transform.rotation = rotation;
+			transform.scale = scale;
+			scene.entities.push_back(SceneEntity{
+				.renderable = core::abi::Renderable::of(MeshId::CUBE, material_id, Vec3(1.0F)),
+				.transform = transform,
+				.hidden = false,
+			});
+		};
+		const Quat identity(1.0F, 0.0F, 0.0F, 0.0F);
+		add(wall, Vec3(0.0F, 1.0F, -2.35F), Vec3(6.0F, 3.0F, 0.18F), identity);
+		add(opaque, Vec3(-2.15F, 0.25F, -0.35F), Vec3(0.7F), identity);
+		add(masked, Vec3(2.15F, 0.35F, -0.15F), Vec3(0.75F), rotation_y(0.35F));
+		add(red, Vec3(-0.28F, 1.05F, -0.70F), Vec3(3.4F, 2.15F, 0.045F), rotation_y(0.55F));
+		add(cyan, Vec3(0.28F, 1.05F, 0.15F), Vec3(3.4F, 2.15F, 0.045F), rotation_y(-0.55F));
+		add(yellow, Vec3(0.85F, 1.15F, -0.15F), Vec3(1.75F, 2.35F, 0.04F), rotation_y(0.12F));
+		return scene;
+	}
+
+	SceneDescription detail_scene_description() {
+		SceneDescription scene;
+		scene.camera.position = Vec3(0.0F, 2.4F, 5.5F);
+		scene.camera.target = Vec3(0.0F, -0.3F, -8.0F);
+		scene.camera.up = Vec3(0.0F, 1.0F, 0.0F);
+		scene.camera.fov_y = 0.85F;
+		scene.light = Vec3(-0.5F, -1.0F, -0.35F);
+		scene.ambient = Vec3(0.24F);
+		scene.clear = Vec3(0.03F, 0.04F, 0.055F);
+		scene.shadows = true;
+		scene.occlusion = true;
+		scene.occlusion_strength = 1.0F;
+		scene.detail_threshold = 1.0F;
+
+		MeshData leveled = core::abi::cube();
+		leveled.levels.clear();
+		leveled.levels.push_back(core::abi::Level{.indices = {24, 25, 26, 24, 26, 27}, .error = 0.012F});
+		leveled.levels.push_back(core::abi::Level{.indices = {24, 25, 26}, .error = 0.025F});
+		const MeshId mesh = scene.meshes.insert("test/detail_cube", leveled);
+
+		const auto material = [](const Vec3& color) {
+			Material held = Material::DEFAULT;
+			held.base_color = color;
+			held.metallic = 0.0F;
+			held.roughness = 0.58F;
+			return held;
+		};
+		const MaterialId near_material = scene.materials.insert("test/detail_near", material(Vec3(0.9F, 0.15F, 0.08F)));
+		const MaterialId mid_material = scene.materials.insert("test/detail_mid", material(Vec3(0.1F, 0.75F, 0.2F)));
+		const MaterialId far_material = scene.materials.insert("test/detail_far", material(Vec3(0.1F, 0.3F, 0.95F)));
+		const MaterialId scaled_material =
+			scene.materials.insert("test/detail_scaled", material(Vec3(0.95F, 0.75F, 0.1F)));
+		const auto add = [&](MaterialId material_id, const Vec3& position, float scale) {
+			Transform transform = Transform::IDENTITY;
+			transform.position = position;
+			transform.scale = Vec3(scale);
+			scene.entities.push_back(SceneEntity{
+				.renderable = core::abi::Renderable::of(mesh, material_id, Vec3(1.0F)),
+				.transform = transform,
+				.hidden = false,
+			});
+		};
+		add(near_material, Vec3(-2.2F, 0.0F, 0.0F), 1.0F);
+		add(mid_material, Vec3(0.0F, 0.0F, -8.0F), 1.0F);
+		add(far_material, Vec3(2.2F, 0.0F, -18.0F), 1.0F);
+		add(scaled_material, Vec3(0.0F, 2.0F, -7.0F), 3.0F);
+		return scene;
+	}
+
+	SceneDescription cover_scene_description() {
+		SceneDescription scene;
+		scene.cover = true;
+		scene.occlusion = true;
+		scene.occlusion_strength = 1.0F;
+		scene.reflections = false;
+		scene.shadows = false;
+		scene.camera.position = Vec3(0.0F, 1.5F, 6.0F);
+		scene.camera.target = Vec3(0.0F, 1.0F, 0.0F);
+		scene.camera.up = Vec3(0.0F, 1.0F, 0.0F);
+		scene.camera.fov_y = 1.0F;
+		scene.light = Vec3(-0.45F, -1.0F, -0.25F);
+		scene.ambient = Vec3(0.30F);
+		scene.clear = Vec3(0.025F, 0.03F, 0.045F);
+		const MaterialId floor = scene.materials.insert("test/cover_floor", Material::DEFAULT);
+		const MaterialId grey = scene.materials.insert("test/cover_wall", Material::DEFAULT);
+		const MaterialId green = scene.materials.insert("test/cover_boxes", Material::DEFAULT);
+		Material glass_material = Material::DEFAULT;
+		glass_material.base_color = Vec3(0.05F, 0.65F, 1.0F);
+		glass_material.opacity = 0.48F;
+		glass_material.metallic = 0.55F;
+		glass_material.roughness = 0.10F;
+		glass_material.blend = Blend::Alpha;
+		const MaterialId glass = scene.materials.insert("test/cover_glass", glass_material);
+		const auto add = [&](MaterialId material, const Vec3& position, const Vec3& scale, const Vec3& tint,
+							 bool covers = false) {
+			Transform transform = Transform::IDENTITY;
+			transform.position = position;
+			transform.scale = scale;
+			scene.entities.push_back(SceneEntity{
+				.renderable = core::abi::Renderable::of(MeshId::CUBE, material, tint),
+				.transform = transform,
+				.hidden = false,
+				.covers = covers,
+			});
+		};
+		add(floor, Vec3(0.0F, -0.5F, 0.0F), Vec3(40.0F, 1.0F, 40.0F), Vec3(0.35F));
+		add(grey, Vec3(0.0F, 0.5F, -8.0F), Vec3(1.0F), Vec3(0.55F), true);
+		add(green, Vec3(0.0F, 0.321F, -10.5F), Vec3(0.25F), Vec3(0.1F, 0.8F, 0.15F));
+		add(green, Vec3(1.4F, 0.321F, -10.5F), Vec3(0.25F), Vec3(0.1F, 0.8F, 0.15F));
+		add(glass, Vec3(-1.5F, 0.55F, -10.0F), Vec3(0.7F, 0.7F, 0.06F), Vec3(1.0F));
+		return scene;
+	}
+
 	struct SceneCapture::Impl {
 		Gpu* gpu = nullptr;
 		std::uint32_t width = 0;
@@ -519,8 +703,9 @@ namespace colby::engine {
 		impl->gpu = &gpu;
 		impl->width = width;
 		impl->height = height;
-		auto scene = SceneRenderer::create(gpu, scene_shader, shadow_shader, occlusion_shader, reflection_shader,
-										   haze_shader, focus_shader, width, height);
+		auto scene =
+			SceneRenderer::create(gpu, scene_shader, shadow_shader, occlusion_shader, reflection_shader, haze_shader,
+								  focus_shader, focus_shader.parent_path() / "cover.spv", width, height);
 		if (!scene) {
 			return std::unexpected(scene.error());
 		}
@@ -584,6 +769,14 @@ namespace colby::engine {
 
 	core::Result<std::vector<core::Mat4>> SceneCapture::joints_readback() const {
 		return impl_->scene->joints_readback();
+	}
+
+	SceneDrawReadback SceneCapture::draw_readback() const {
+		return impl_->scene->draw_readback();
+	}
+
+	core::Result<CoverReadback> SceneCapture::cover_readback() const {
+		return impl_->scene->cover_readback();
 	}
 
 	core::Result<CapturedImage> SceneCapture::render(const SceneDescription& scene, const PostSettings& settings,

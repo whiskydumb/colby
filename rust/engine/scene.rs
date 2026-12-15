@@ -2136,8 +2136,7 @@ impl Scene {
 
 	/// The commands this frame's lists were drawn through, five words a batch,
 	/// for a test.
-	#[cfg(test)]
-	pub(crate) fn cover_command_values(&self) -> Option<Vec<u32>> {
+	pub fn cover_command_values(&self) -> Option<Vec<u32>> {
 		let batches = u32::try_from(self.batches.len() + self.blended.len()).ok()?;
 
 		self.covering
@@ -2146,13 +2145,18 @@ impl Scene {
 	}
 
 	/// Whether the test kept each thing of this frame's lists, for a test.
-	#[cfg(test)]
-	pub(crate) fn cover_kept_values(&self) -> Option<Vec<u32>> {
+	pub fn cover_kept_values(&self) -> Option<Vec<u32>> {
 		let count = u32::try_from(self.covering.reaches.len()).ok()?;
 
 		self.covering
 			.cover
 			.kept_values(&self.device, &self.queue, count)
+	}
+
+	/// This frame's reach records as their exact sixteen little-endian words, for
+	/// the golden harness.
+	pub fn cover_reach_words(&self) -> Vec<u32> {
+		bytemuck::cast_slice(&self.covering.reaches).to_vec()
 	}
 
 	/// Asks for the pass before the scene whether or not anything reads it,

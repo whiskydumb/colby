@@ -21,6 +21,7 @@ add_library(
 		mesh_capture.cpp
 		brdf.cpp
 		decal.cpp
+		detail.cpp
 		post.cpp
 		scene.cpp
 		shadow.cpp
@@ -61,6 +62,7 @@ add_slang_shader(colby_engine shaders/occlusion.slang)
 add_slang_shader(colby_engine shaders/reflection.slang)
 add_slang_shader(colby_engine shaders/haze.slang)
 add_slang_shader(colby_engine shaders/focus.slang)
+add_slang_shader(colby_engine shaders/cover.slang)
 add_slang_shader(colby_engine shaders/shadow.slang)
 
 add_subdirectory(tests)

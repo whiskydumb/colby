@@ -785,7 +785,6 @@ impl Cover {
 	/// @param device - to build the staging buffer on
 	/// @param queue - to submit the copy on
 	/// @param count - how many things the lists held
-	#[cfg(test)]
 	pub(crate) fn kept_values(
 		&self,
 		device: &Device,
@@ -800,7 +799,6 @@ impl Cover {
 	/// @param device - to build the staging buffer on
 	/// @param queue - to submit the copy on
 	/// @param batches - how many batches the lists held
-	#[cfg(test)]
 	pub(crate) fn command_values(
 		&self,
 		device: &Device,
@@ -946,13 +944,7 @@ fn bytes_of_count<T>(count: usize) -> Result<BufferAddress> {
 
 /// The copy bit a test reads a buffer or the pyramid back through: a test's
 /// and only a test's.
-const fn copied() -> BufferUsages {
-	if cfg!(test) {
-		BufferUsages::COPY_SRC
-	} else {
-		BufferUsages::empty()
-	}
-}
+const fn copied() -> BufferUsages { BufferUsages::COPY_SRC }
 
 /// The buffers, sized for the most things a world holds.
 ///
@@ -1273,8 +1265,7 @@ const fn written_entry(binding: u32) -> BindGroupLayoutEntry {
 	}
 }
 
-/// A buffer's first `count` words, read back. A test's.
-#[cfg(test)]
+/// A buffer's first `count` words, read back, for the golden harness.
 fn words(device: &Device, queue: &Queue, buffer: &Buffer, count: u32) -> Option<Vec<u32>> {
 	let size = u64::from(count) * 4;
 	let staging = device.create_buffer(&BufferDescriptor {
@@ -1301,7 +1292,6 @@ fn words(device: &Device, queue: &Queue, buffer: &Buffer, count: u32) -> Option<
 }
 
 /// A staging buffer's bytes, once the queue has written them. A test's.
-#[cfg(test)]
 fn mapped(device: &Device, staging: &Buffer) -> Option<Vec<u8>> {
 	let slice = staging.slice(..);
 

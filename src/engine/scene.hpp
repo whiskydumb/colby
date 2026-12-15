@@ -40,6 +40,8 @@ namespace colby::engine {
 		core::abi::Decal decal = core::abi::Decal::NONE;
 		/// whether decals landing on it are painted into its surface.
 		bool takes_decals = true;
+		/// whether its drawing record says it covers what is behind it.
+		bool covers = false;
 	};
 
 	/// the small world the ported scene pass draws.
@@ -81,6 +83,12 @@ namespace colby::engine {
 		float haze = 0.0F;
 		/// the `r.decals` budget as a float, before rust's clamp and truncation.
 		float decal_budget = 32.0F;
+		/// the `r.detail` pixel threshold; nought or less draws every mesh whole.
+		float detail_threshold = 1.0F;
+		/// the `r.cover` switch: gpu occlusion culling through the prepass depth.
+		bool cover = true;
+		/// the `r.cover_size` pixel size; nought, less or nan disables the small split.
+		float cover_size = 32.0F;
 	};
 
 	/// the numeric buffers the prepass, occlusion and reflection passes wrote, decoded to f32.
@@ -115,6 +123,40 @@ namespace colby::engine {
 		std::vector<std::vector<std::uint8_t>> levels;
 	};
 
+	/// one flattened batch of the last frame, with the index run it drew.
+	struct SceneBatchReadback {
+		std::uint32_t mesh = 0;
+		std::uint32_t material = 0;
+		std::uint32_t first = 0;
+		std::uint32_t count = 0;
+		std::uint32_t first_index = 0;
+		std::uint32_t index_count = 0;
+		std::uint8_t level = 0;
+		core::abi::Blend blend = core::abi::Blend::Opaque;
+		bool skinned = false;
+	};
+
+	/// the flattened batches of the last frame, split exactly as the passes draw them.
+	struct SceneDrawReadback {
+		std::vector<SceneBatchReadback> solid;
+		std::vector<SceneBatchReadback> blended;
+		std::vector<SceneBatchReadback> shadow;
+	};
+
+	/// the integer outputs of the gpu cover pass, read back after the synchronous frame.
+	struct CoverReadback {
+		bool ran = false;
+		std::uint32_t instances = 0;
+		std::uint32_t triangles = 0;
+		std::vector<std::uint32_t> kept;
+		std::vector<std::uint32_t> commands;
+		std::vector<std::uint32_t> reaches;
+		std::uint32_t small = 0;
+		std::uint32_t batches = 0;
+		std::uint32_t pyramid_levels = 0;
+		std::uint64_t pyramid_fnv1a = 0;
+	};
+
 	/// a synchronous renderer of the scene's own pass.
 	class COLBY_ENGINE_API SceneRenderer {
 	public:
@@ -129,7 +171,7 @@ namespace colby::engine {
 		create(Gpu& gpu, const std::filesystem::path& shader_path, const std::filesystem::path& shadow_shader_path,
 			   const std::filesystem::path& occlusion_shader_path, const std::filesystem::path& reflection_shader_path,
 			   const std::filesystem::path& haze_shader_path, const std::filesystem::path& focus_shader_path,
-			   std::uint32_t width, std::uint32_t height);
+			   const std::filesystem::path& cover_shader_path, std::uint32_t width, std::uint32_t height);
 
 		SceneRenderer(const SceneRenderer&) = delete;
 		SceneRenderer(SceneRenderer&&) = delete;
@@ -158,6 +200,12 @@ namespace colby::engine {
 
 		/// copies the joint matrices gathered and uploaded for the last frame.
 		[[nodiscard]] core::Result<std::vector<core::Mat4>> joints_readback() const;
+
+		/// the flattened batch metadata of the last frame, for verification harnesses only.
+		[[nodiscard]] SceneDrawReadback draw_readback() const;
+
+		/// the integer outputs of the last frame's gpu cover pass, for verification harnesses only.
+		[[nodiscard]] core::Result<CoverReadback> cover_readback() const;
 
 		struct Impl;
 
