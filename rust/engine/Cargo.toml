@@ -23,6 +23,7 @@ winit.workspace = true
 # a pixel test is the only honest way to answer it.
 [dev-dependencies]
 colby_asset.workspace = true
+colby_bake.workspace = true
 
 [lints]
 workspace = true

@@ -58,6 +58,9 @@ namespace colby::engine {
 	/// one empty particle control and one mixed visible, hidden and textured particle scene.
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription sparks_scene_description(bool empty = false);
 
+	/// the lightmap scene: baked opaque and masked things beside moving, skipped and glass controls.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription lightmap_scene_description();
+
 	/// a synchronous one-frame renderer of the whole hdr pipeline.
 	class COLBY_ENGINE_API SceneCapture {
 	public:
@@ -113,6 +116,9 @@ namespace colby::engine {
 
 		/// the exact particle upload and draw list of the last frame, for verification harnesses only.
 		[[nodiscard]] core::Result<SparkReadback> sparks_readback() const;
+
+		/// the exact lightmap table/upload state of the last frame, for verification harnesses only.
+		[[nodiscard]] core::Result<LightmapReadback> lightmap_readback() const;
 
 		struct Impl;
 

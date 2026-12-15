@@ -871,6 +871,16 @@ float3 shade(VertexOutput input, float4 sampled, float lit, float4 found) {
 	return shaded(input, sampled, lit, found, float4(0.0, 0.0, 0.0, 0.0));
 }
 
+// rust shader.wgsl baked_at: level zero exactly, with the picture's alpha
+// replaced by one because the baked-place path has no unlit marker.
+float4 baked_at(VertexOutput input) {
+	return float4(lightmap.SampleLevel(lightmap_sampler, input.lightmap, 0.0).rgb, 1.0);
+}
+
+float3 shade_baked(VertexOutput input, float4 sampled, float lit, float4 found) {
+	return shaded(input, sampled, lit, found, baked_at(input));
+}
+
 [shader("fragment")]
 float4 fragment_main(VertexOutput input) : SV_Target {
 	float4 sampled = albedo.Sample(surface_sampler, input.uv);
@@ -893,6 +903,24 @@ float4 fragment_masked(VertexOutput input) : SV_Target {
 // `seen` is one here because the blended pass neither has nor wants a
 // prepass occlusion texture; the color is its lit rgb and the alpha is the
 // albedo's alpha times vertex paint and material opacity.
+[shader("fragment")]
+float4 fragment_baked(VertexOutput input) : SV_Target {
+	float4 sampled = albedo.Sample(surface_sampler, input.uv);
+
+	return float4(shade_baked(input, sampled, seen(input), found_at(input.clip_position.xy)), 1.0);
+}
+
+[shader("fragment")]
+float4 fragment_masked_baked(VertexOutput input) : SV_Target {
+	float4 sampled = albedo.Sample(surface_sampler, input.uv);
+	float lit = seen(input);
+	if (sampled.a * input.paint_alpha < MASK_CUTOFF) {
+		discard;
+	}
+
+	return float4(shade_baked(input, sampled, lit, found_at(input.clip_position.xy)), 1.0);
+}
+
 [shader("fragment")]
 float4 fragment_blended(VertexOutput input) : SV_Target {
 	float4 sampled = albedo.Sample(surface_sampler, input.uv);

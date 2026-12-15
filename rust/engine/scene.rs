@@ -2153,8 +2153,8 @@ impl Scene {
 			.kept_values(&self.device, &self.queue, count)
 	}
 
-	/// This frame's reach records as their exact sixteen little-endian words, for
-	/// the golden harness.
+	/// This frame's reach records as their exact sixteen little-endian words,
+	/// for the golden harness.
 	pub fn cover_reach_words(&self) -> Vec<u32> {
 		bytemuck::cast_slice(&self.covering.reaches).to_vec()
 	}
@@ -2296,7 +2296,9 @@ impl Scene {
 		for run in self.strew.drawn() {
 			write(&mut out, run, u32::MAX);
 		}
-		let total: usize = (0..MAPS).map(|map| self.strew.cast(map).len()).sum();
+		let total: usize = (0..MAPS)
+			.map(|map| self.strew.cast(map).len())
+			.sum();
 		out.push(u32::try_from(total).unwrap_or(u32::MAX));
 		for map in 0..MAPS {
 			for run in self.strew.cast(map) {
@@ -2310,6 +2312,67 @@ impl Scene {
 	/// harness: slot, copies, room, revision, digest low/high and refusal.
 	#[must_use]
 	pub fn strew_buffer_values(&self) -> Vec<u32> { self.strew.held_values() }
+
+	/// The lightmap state of the last frame, flattened for the golden scene
+	/// harness: whether one is read, its slot/revision/size, how many places
+	/// were handed out, the table capacity, and every place's exact f32 bits.
+	#[must_use]
+	pub fn lightmap_values(&self) -> Vec<u32> {
+		let (source, size, written) = self.lightmap.values();
+		let (slot, revision) = source.unwrap_or((u32::MAX, 0));
+		let mut out = vec![
+			u32::from(source.is_some()),
+			slot,
+			revision,
+			size[0],
+			size[1],
+			u32::try_from(written.len()).unwrap_or(u32::MAX),
+			u32::try_from(MAX_ENTITIES).unwrap_or(u32::MAX),
+		];
+		for place in written {
+			out.extend(place.map(f32::to_bits));
+		}
+		out
+	}
+
+	/// The solid and blended batches of the last frame, flattened for the
+	/// golden harness: mesh, material, level, first, count, blend row, skinned,
+	/// small and ambient row. Solids come first, then a count and the blended.
+	#[must_use]
+	pub fn scene_batch_values(&self) -> Vec<u32> {
+		fn write(out: &mut Vec<u32>, batch: &Batch) {
+			let blend = match batch.blend {
+				| Blend::Opaque => 0,
+				| Blend::Mask => 1,
+				| Blend::Alpha => 2,
+			};
+			let ambient = match batch.ambient {
+				| Ambient::Sky => 0,
+				| Ambient::Lightmap => 1,
+				| Ambient::Probes => 2,
+			};
+			out.extend([
+				u32::try_from(batch.mesh).unwrap_or(u32::MAX),
+				u32::try_from(batch.material).unwrap_or(u32::MAX),
+				u32::from(batch.level),
+				batch.first,
+				batch.count,
+				blend,
+				u32::from(batch.skinned),
+				u32::from(batch.small),
+				ambient,
+			]);
+		}
+		let mut out = vec![u32::try_from(self.batches.len()).unwrap_or(u32::MAX)];
+		for batch in &self.batches {
+			write(&mut out, batch);
+		}
+		out.push(u32::try_from(self.blended.len()).unwrap_or(u32::MAX));
+		for batch in &self.blended {
+			write(&mut out, batch);
+		}
+		out
+	}
 
 	/// The particle runs of the last frame, flattened for the golden scene
 	/// harness: blend row, texture slot, first instance and count.

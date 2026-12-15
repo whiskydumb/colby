@@ -38,6 +38,7 @@ target_link_libraries(
 	colby_engine
 	PUBLIC
 		colby_core
+		colby_bake
 		Vulkan::Vulkan
 	PRIVATE
 		SDL3::SDL3

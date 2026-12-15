@@ -1,6 +1,8 @@
 #include "engine/scene_capture.hpp"
 #include "engine/decal.hpp"
 
+#include "bake/atlas.hpp"
+
 #include "core/abi/terrain.hpp"
 
 #include "engine/gpu.hpp"
@@ -177,6 +179,170 @@ namespace colby::engine {
 				data.vertices.insert(data.vertices.end(), piece.vertices.begin(), piece.vertices.end());
 			}
 			return data;
+		}
+
+		constexpr std::array<std::uint8_t, 2> HQ{0x00, 0x34};
+		constexpr std::array<std::uint8_t, 2> HH{0x00, 0x38};
+		constexpr std::array<std::uint8_t, 2> HT{0x00, 0x3A};
+		constexpr std::array<std::uint8_t, 2> H1{0x00, 0x3C};
+
+		void half_at(std::vector<std::uint8_t>& bytes, std::size_t at, const std::array<std::uint8_t, 2>& half) {
+			bytes[at] = half[0];
+			bytes[at + 1] = half[1];
+		}
+
+		void paint_lightmap(TextureData& data, const bake::Atlas& atlas,
+							const std::vector<std::pair<std::size_t, bake::Rect>>& rects) {
+			data.width = atlas.width;
+			data.height = atlas.height;
+			data.faces = 1;
+			data.texel = Texel::Rgba16Float;
+			data.levels.clear();
+			data.levels.emplace_back(static_cast<std::size_t>(atlas.width) * atlas.height * 8U, 0);
+			for (std::size_t index = 0; index < rects.size(); ++index) {
+				const bake::Rect rect = rects[index].second;
+				for (std::uint32_t y = 0; y < rect.height; ++y) {
+					for (std::uint32_t x = 0; x < rect.width; ++x) {
+						const std::size_t at =
+							((static_cast<std::size_t>(rect.top + y) * atlas.width) + rect.left + x) * 8U;
+						half_at(data.levels[0], at, x * 2U >= rect.width ? HT : HQ);
+						half_at(data.levels[0], at + 2U, y * 2U >= rect.height ? HT : HQ);
+						std::array<std::uint8_t, 2> shade = HQ;
+						if (index % 3U == 0U) {
+							shade = H1;
+						} else if (index % 3U == 1U) {
+							shade = HH;
+						}
+						half_at(data.levels[0], at + 4U, shade);
+						half_at(data.levels[0], at + 6U, H1);
+					}
+				}
+			}
+		}
+
+		[[nodiscard]] bool bake_scene_shown(const SceneDescription& scene, core::abi::EntityId id) {
+			if (id.is_none() || id.slot() >= scene.entities.size()) {
+				return false;
+			}
+			core::abi::EntityId at = id;
+			for (std::size_t depth = 0; depth < core::abi::MAX_ENTITIES; ++depth) {
+				if (at.is_none()) {
+					return true;
+				}
+				if (at.slot() >= scene.entities.size()) {
+					return true;
+				}
+				if (scene.entities[at.slot()].hidden) {
+					return false;
+				}
+				at = scene.entities[at.slot()].parent;
+			}
+			return true;
+		}
+
+		[[nodiscard]] bool bake_scene_still(const SceneDescription& scene, core::abi::EntityId id) {
+			core::abi::EntityId at = id;
+			for (std::size_t depth = 0; depth < core::abi::MAX_ENTITIES; ++depth) {
+				if (at.is_none()) {
+					return true;
+				}
+				if (at.slot() < scene.entities.size() && scene.entities[at.slot()].moving) {
+					return false;
+				}
+				at = at.slot() < scene.entities.size() ? scene.entities[at.slot()].parent : core::abi::EntityId::NONE;
+			}
+			return true;
+		}
+
+		[[nodiscard]] core::abi::Transform bake_scene_placed(const SceneDescription& scene, std::size_t index) {
+			core::abi::Transform placed = scene.entities[index].transform;
+			core::abi::EntityId above = scene.entities[index].parent;
+			for (std::size_t depth = 0; depth < core::abi::MAX_ENTITIES; ++depth) {
+				if (above.is_none() || above.slot() >= scene.entities.size()) {
+					break;
+				}
+				placed = scene.entities[above.slot()].transform.then(placed);
+				above = scene.entities[above.slot()].parent;
+			}
+			return placed;
+		}
+
+		bool bake_places(SceneDescription& scene) {
+			bake::AtlasScene gathered;
+			std::vector<std::size_t> owners;
+			for (std::size_t entity_index = 0; entity_index < scene.entities.size(); ++entity_index) {
+				const SceneEntity& entity = scene.entities[entity_index];
+				const core::abi::EntityId id = entity.id.is_some() ?
+												   entity.id :
+												   core::abi::EntityId::at(static_cast<std::uint32_t>(entity_index), 1);
+				if (!bake_scene_shown(scene, id) || entity.renderable.pose.is_some() || entity.baking.is_skipped() ||
+					entity.strewing.does_strew() || !bake_scene_still(scene, id)) {
+					continue;
+				}
+				const auto* mesh_entry = scene.meshes.get(entity.renderable.mesh);
+				const MeshData* mesh = mesh_entry == nullptr ? nullptr : &mesh_entry->value();
+				if (mesh == nullptr || mesh->indices.empty()) {
+					continue;
+				}
+				const Material* held = scene.materials.get(entity.renderable.material);
+				const Material material = held == nullptr ? Material::DEFAULT : *held;
+				if (material.blend == Blend::Alpha) {
+					continue;
+				}
+				const auto base = static_cast<std::uint32_t>(gathered.corners.size());
+				const auto first = static_cast<std::uint32_t>(gathered.triangles.size());
+				const core::Mat4 matrix = bake_scene_placed(scene, entity_index).matrix();
+				for (std::size_t vertex = 0; vertex < mesh->vertices.size(); ++vertex) {
+					core::Vec2 uv2(0.0F);
+					if (vertex < mesh->paint.size()) {
+						uv2 = core::Vec2(mesh->paint[vertex].uv2[0], mesh->paint[vertex].uv2[1]);
+					}
+					const auto position = mesh->vertices[vertex].position;
+					gathered.corners.push_back(bake::AtlasCorner{
+						.position = core::detail::glam_mat4_transform_point3(
+							matrix, Vec3(position[0], position[1], position[2])),
+						.uv2 = uv2,
+					});
+				}
+				const core::abi::Transform placed_transform = bake_scene_placed(scene, entity_index);
+				const bool mirrored =
+					placed_transform.scale.x * placed_transform.scale.y * placed_transform.scale.z < 0.0F;
+				for (std::size_t at = 0; at + 2 < mesh->indices.size(); at += 3) {
+					const std::uint32_t one = mesh->indices[at];
+					const std::uint32_t two = mesh->indices[at + 1];
+					const std::uint32_t three = mesh->indices[at + 2];
+					if (one < mesh->vertices.size() && two < mesh->vertices.size() && three < mesh->vertices.size()) {
+						gathered.triangles.push_back(
+							{base + one, base + (mirrored ? three : two), base + (mirrored ? two : three)});
+					}
+				}
+				gathered.pieces.push_back(bake::AtlasPiece{
+					.unlit = material.unlit,
+					.sheet = mesh->sheet,
+					.first = first,
+					.count = static_cast<std::uint32_t>(gathered.triangles.size()) - first,
+				});
+				owners.push_back(entity_index);
+			}
+			auto atlas = bake::Atlas::of(gathered, core::unwrap::TEXELS);
+			if (!atlas) {
+				return false;
+			}
+			std::vector<std::pair<std::size_t, bake::Rect>> rects;
+			for (std::uint32_t piece = 0; piece < gathered.pieces.size(); ++piece) {
+				if (const auto rect = atlas->place(piece)) {
+					SceneEntity& entity = scene.entities[owners[piece]];
+					entity.baking.left = static_cast<std::int32_t>(rect->left);
+					entity.baking.top = static_cast<std::int32_t>(rect->top);
+					entity.baking.width = static_cast<std::int32_t>(rect->width);
+					entity.baking.height = static_cast<std::int32_t>(rect->height);
+					rects.emplace_back(piece, *rect);
+				}
+			}
+			TextureData picture;
+			paint_lightmap(picture, *atlas, rects);
+			scene.lightmap = scene.textures.insert("test/lightmap", picture);
+			return true;
 		}
 
 	} // namespace
@@ -854,6 +1020,49 @@ namespace colby::engine {
 		return scene;
 	}
 
+	SceneDescription lightmap_scene_description() {
+		SceneDescription scene = shadow_scene_description();
+		scene.occlusion = true;
+		scene.occlusion_strength = 1.0F;
+		scene.ambient = Vec3(0.04F);
+		for (std::size_t index = 0; index < scene.entities.size(); ++index) {
+			scene.entities[index].id = core::abi::EntityId::at(static_cast<std::uint32_t>(index), 1);
+		}
+		scene.entities[3].baking.skip = 1;
+		scene.entities[5].moving = true;
+		Material glass = Material::DEFAULT;
+		glass.blend = Blend::Alpha;
+		glass.base_color = Vec3(0.1F, 0.7F, 1.0F);
+		glass.opacity = 0.45F;
+		const MaterialId glass_id = scene.materials.insert("test/lightmap_glass", glass);
+		Transform transform = Transform::IDENTITY;
+		transform.position = Vec3(1.2F, 0.45F, 2.2F);
+		transform.scale = Vec3(0.5F);
+		SceneEntity pane{.renderable = core::abi::Renderable::of(MeshId::CUBE, glass_id, Vec3(1.0F)),
+						 .transform = transform,
+						};
+		pane.baking.left = 1;
+		pane.baking.top = 1;
+		pane.baking.width = 2;
+		pane.baking.height = 2;
+		pane.id = core::abi::EntityId::at(static_cast<std::uint32_t>(scene.entities.size()), 1);
+		scene.entities.push_back(pane);
+		Transform riding_transform = Transform::IDENTITY;
+		riding_transform.position = Vec3(1.4F, 0.0F, 0.0F);
+		riding_transform.scale = Vec3(0.25F);
+		SceneEntity riding{
+			.renderable = core::abi::Renderable::of(MeshId::CUBE, scene.materials.find("smooth_red"), Vec3(1.0F)),
+			.transform = riding_transform,
+		};
+		riding.id = core::abi::EntityId::at(static_cast<std::uint32_t>(scene.entities.size()), 1);
+		riding.parent = scene.entities[5].id;
+		scene.entities.push_back(riding);
+		if (!bake_places(scene)) {
+			scene.lightmap = core::abi::TextureId::NONE;
+		}
+		return scene;
+	}
+
 	struct SceneCapture::Impl {
 		Gpu* gpu = nullptr;
 		std::uint32_t width = 0;
@@ -972,6 +1181,10 @@ namespace colby::engine {
 
 	core::Result<SparkReadback> SceneCapture::sparks_readback() const {
 		return impl_->scene->sparks_readback();
+	}
+
+	core::Result<LightmapReadback> SceneCapture::lightmap_readback() const {
+		return impl_->scene->lightmap_readback();
 	}
 
 	core::Result<CapturedImage> SceneCapture::render(const SceneDescription& scene, const PostSettings& settings,

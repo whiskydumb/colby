@@ -227,6 +227,11 @@ impl Lightmap {
 	/// The places handed out so far this frame.
 	#[cfg(test)]
 	pub(crate) fn written(&self) -> &[Place] { &self.written }
+
+	/// The binding state and exact places, for the golden harness.
+	pub(crate) fn values(&self) -> (Option<(u32, u32)>, [u32; 2], &[Place]) {
+		(self.source, self.size, &self.written)
+	}
 }
 
 /// One thing's place as the vertex stage reads it.

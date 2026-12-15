@@ -392,6 +392,7 @@ name = "colby_engine"
 version = "0.1.0"
 dependencies = [
  "colby_asset",
+ "colby_bake",
  "colby_core",
  "pollster",
  "wgpu",

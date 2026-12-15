@@ -65,6 +65,9 @@ namespace colby::engine {
 		constexpr std::uint32_t STREW_MASKED = 1;
 		constexpr std::uint32_t STREW_UNLIT = 2;
 		constexpr std::uint32_t STREW_UNPAINTED = 4;
+		constexpr std::uint32_t AMBIENT_SKY = 0;
+		constexpr std::uint32_t AMBIENT_LIGHTMAP = 1;
+		constexpr std::uint32_t LIGHTMAP_PLACE_BYTES = 16;
 
 		struct CoverReach {
 			std::array<float, 3> center{};
@@ -296,6 +299,7 @@ namespace colby::engine {
 			std::uint32_t count = 0;
 			std::uint8_t level = 0;
 			Blend blend = Blend::Opaque;
+			std::uint32_t ambient = AMBIENT_SKY;
 			bool small = false;
 		};
 
@@ -434,6 +438,22 @@ namespace colby::engine {
 				return std::bit_cast<std::int32_t>(ordered);
 			};
 			return key(one) < key(two);
+		}
+
+		/// one thing's place as the vertex stage reads it, rust lightmap::place_of exactly.
+		[[nodiscard]] std::optional<std::array<float, 4>> lightmap_place_of(const core::abi::Baking& baking,
+																			std::uint32_t width, std::uint32_t height) {
+			if (!baking.is_baked() || width == 0 || height == 0) {
+				return std::nullopt;
+			}
+			const auto across = static_cast<double>(width);
+			const auto down = static_cast<double>(height);
+			return std::array<float, 4>{
+				static_cast<float>(static_cast<double>(baking.width) / across),
+				static_cast<float>(static_cast<double>(baking.height) / down),
+				static_cast<float>(static_cast<double>(baking.left) / across),
+				static_cast<float>(static_cast<double>(baking.top) / down),
+			};
 		}
 
 		/// rust scene::grain: milliparts of a depth, nan as nought, with rust's
@@ -1044,12 +1064,13 @@ namespace colby::engine {
 		}
 
 		[[nodiscard]] Result<detail::UniqueHandle<VkSampler>> make_sampler(VkDevice device, VkSamplerAddressMode mode,
-																		   bool anisotropic, bool compare) {
+																		   bool anisotropic, bool compare,
+																		   bool nearest_mip = false) {
 			VkSamplerCreateInfo info{};
 			info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
 			info.magFilter = VK_FILTER_LINEAR;
 			info.minFilter = VK_FILTER_LINEAR;
-			info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+			info.mipmapMode = nearest_mip ? VK_SAMPLER_MIPMAP_MODE_NEAREST : VK_SAMPLER_MIPMAP_MODE_LINEAR;
 			info.addressModeU = mode;
 			info.addressModeV = mode;
 			info.addressModeW = mode;
@@ -1515,6 +1536,13 @@ namespace colby::engine {
 		UploadedTexture reflections;
 		UploadedTexture lightmap;
 		UploadedTexture probes;
+		bool lightmap_reading = false;
+		std::uint32_t lightmap_slot = UINT32_MAX;
+		std::uint32_t lightmap_revision = 0;
+		std::uint32_t lightmap_width = 0;
+		std::uint32_t lightmap_height = 0;
+		std::uint32_t lightmap_rebinds = 0;
+		std::vector<std::array<float, 4>> lightmap_written;
 		std::unique_ptr<shadow::Maps> maps;
 		detail::UniqueHandle<VkSampler> samplers[2];
 		detail::UniqueHandle<VkSampler> decal_sampler;
@@ -1539,6 +1567,8 @@ namespace colby::engine {
 		detail::UniqueHandle<VkPipeline> opaque_pipeline;
 		detail::UniqueHandle<VkPipeline> masked_pipeline;
 		detail::UniqueHandle<VkPipeline> blended_pipeline;
+		detail::UniqueHandle<VkPipeline> baked_pipeline;
+		detail::UniqueHandle<VkPipeline> masked_baked_pipeline;
 		detail::UniqueHandle<VkPipeline> skinned_opaque_pipeline;
 		detail::UniqueHandle<VkPipeline> skinned_masked_pipeline;
 		detail::UniqueHandle<VkPipeline> skinned_blended_pipeline;
@@ -2040,9 +2070,10 @@ namespace colby::engine {
 						 vma_detail::buffer(allocator, empty_globals.data(), empty_globals.size(),
 											VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "creating the scene globals"));
 		const std::array<std::uint8_t, 16> zero_place{};
-		COLBY_SCENE_TAKE(impl->places_buffer, vma_detail::buffer(allocator, zero_place.data(), zero_place.size(),
-																 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-																 "creating the lightmap places stand-in"));
+		COLBY_SCENE_TAKE(impl->places_buffer,
+						 vma_detail::buffer(allocator, zero_place.data(),
+											core::abi::MAX_ENTITIES * LIGHTMAP_PLACE_BYTES,
+											VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "creating the lightmap places table"));
 		COLBY_SCENE_TAKE(impl->joints_buffer,
 						 vma_detail::buffer(allocator, nullptr, JOINT_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 											"creating the joints buffer"));
@@ -2115,7 +2146,7 @@ namespace colby::engine {
 		COLBY_SCENE_TAKE(impl->split_sampler,
 						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, false));
 		COLBY_SCENE_TAKE(impl->lightmap_sampler,
-						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, false));
+						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, false, true));
 
 		const VkShaderStageFlags fragment = VK_SHADER_STAGE_FRAGMENT_BIT;
 		const VkShaderStageFlags both = static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_VERTEX_BIT) |
@@ -2210,6 +2241,12 @@ namespace colby::engine {
 		COLBY_SCENE_TAKE(impl->skinned_blended_pipeline,
 						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_blended",
 									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 1, true, true));
+		COLBY_SCENE_TAKE(impl->baked_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_baked",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT));
+		COLBY_SCENE_TAKE(impl->masked_baked_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_masked_baked",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT));
 		COLBY_SCENE_TAKE(impl->prepass_opaque_pipeline,
 						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_prepass",
 									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 2));
@@ -2581,7 +2618,7 @@ namespace colby::engine {
 		vkutil::write_image_descriptor(device, impl->frame_set, 11, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
 									   impl->lightmap_sampler.get());
 		vkutil::write_buffer_descriptor(device, impl->frame_set, 12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-										impl->places_buffer.get(), 16);
+										impl->places_buffer.get(), core::abi::MAX_ENTITIES * LIGHTMAP_PLACE_BYTES);
 		vkutil::write_image_descriptor(device, impl->frame_set, 13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
 									   impl->probes.view.get(), VK_NULL_HANDLE);
 		vkutil::write_buffer_descriptor(device, impl->joints_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -2735,6 +2772,35 @@ namespace colby::engine {
 			}
 			uploaded->revision = entry->revision();
 			impl.textures[slot] = std::move(*uploaded);
+		}
+
+		// the world's flat lightmap picture, exactly rust sync_lightmap: a cube, a
+		// missing upload or the switch off all bind the one black texel and hand no places.
+		{
+			std::optional<std::tuple<std::uint32_t, std::uint32_t, VkImageView, std::uint32_t, std::uint32_t>> picture;
+			if (scene.lightmap_enabled && scene.lightmap.is_some()) {
+				if (const auto* entry = scene.textures.get(scene.lightmap)) {
+					const std::uint32_t slot = scene.lightmap.index();
+					if (!entry->value().is_cube() && slot < impl.textures.size() && impl.textures[slot].view) {
+						picture = std::tuple(slot, entry->revision(), impl.textures[slot].view.get(),
+											 entry->value().width, entry->value().height);
+					}
+				}
+			}
+			const std::uint32_t wanted_slot = picture ? std::get<0>(*picture) : UINT32_MAX;
+			const std::uint32_t wanted_revision = picture ? std::get<1>(*picture) : 0U;
+			impl.lightmap_width = picture ? std::get<3>(*picture) : 0U;
+			impl.lightmap_height = picture ? std::get<4>(*picture) : 0U;
+			if (wanted_slot != impl.lightmap_slot || wanted_revision != impl.lightmap_revision ||
+				impl.lightmap_reading != picture.has_value()) {
+				vkutil::write_image_descriptor(device, impl.frame_set, 10, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+											   picture ? std::get<2>(*picture) : impl.lightmap.view.get(),
+											   VK_NULL_HANDLE);
+				impl.lightmap_slot = wanted_slot;
+				impl.lightmap_revision = wanted_revision;
+				impl.lightmap_reading = picture.has_value();
+				impl.lightmap_rebinds += 1;
+			}
 		}
 
 		// particles lay out after the picture table exactly as rust's sync_tables does.
@@ -3388,6 +3454,7 @@ namespace colby::engine {
 		}
 
 		// cull, flatten and batch in the sorted-key order of the rust scene.
+		impl.lightmap_written.clear();
 		std::vector<Placement> staged;
 		std::vector<Placed> staged_boxes;
 		std::vector<Ordered> order;
@@ -3445,6 +3512,16 @@ namespace colby::engine {
 			placement.skin[0] = joint_run[0];
 			placement.skin[1] = joint_run[1];
 			placement.skin[2] = entity.takes_decals ? 0U : 1U;
+			std::uint32_t ambient = AMBIENT_SKY;
+			if (surface.blend != Blend::Alpha && !mesh.skinned()) {
+				if (const auto place = lightmap_place_of(entity.baking, impl.lightmap_width, impl.lightmap_height);
+					place && impl.lightmap_written.size() < core::abi::MAX_ENTITIES) {
+					const auto place_index = static_cast<std::uint32_t>(impl.lightmap_written.size());
+					impl.lightmap_written.push_back(*place);
+					placement.skin[3] = place_index;
+					ambient = AMBIENT_LIGHTMAP;
+				}
+			}
 			staged.push_back(placement);
 			staged_boxes.push_back(placed);
 			const auto level = static_cast<std::uint32_t>(level_for(mesh, placed, drawn_transform));
@@ -3456,7 +3533,7 @@ namespace colby::engine {
 				.mesh = static_cast<std::uint32_t>(mesh_slot),
 				.level = static_cast<std::uint8_t>(level),
 				.material = static_cast<std::uint32_t>(material_slot),
-				.ambient = 0,
+				.ambient = ambient,
 				.small = !alpha && !entity.covers && cover_small_under.has_value() &&
 						 detail_eye.under(detail_box(placed), *cover_small_under),
 				.entity = index,
@@ -3501,7 +3578,8 @@ namespace colby::engine {
 			if (mesh.index_count == 0) {
 				continue;
 			}
-			const Mat4 model = entity.transform.matrix();
+			const core::abi::Transform caster_transform = scene_drawn_transform(scene, index);
+			const Mat4 model = caster_transform.matrix();
 			const auto joint_run = joints.take(poses, skeletons, entity.renderable.pose, scene.pose_interpolation);
 			Placed caster_box = placed_of(mesh.bounds_center, mesh.bounds_half, model);
 			if (mesh.skinned() && joint_run[1] != 0) {
@@ -3509,8 +3587,8 @@ namespace colby::engine {
 					caster_box = placed_of(posed->center, posed->half, model);
 				}
 			}
-			const auto caster_level = static_cast<std::uint32_t>(level_for(mesh, caster_box, entity.transform));
-			const Vec3 normal = normal_scale(entity.transform.scale);
+			const auto caster_level = static_cast<std::uint32_t>(level_for(mesh, caster_box, caster_transform));
+			const Vec3 normal = normal_scale(caster_transform.scale);
 			const Vec3 tint = entity.renderable.color * surface.base_color;
 			Placement placement;
 			const auto model_columns = columns(model);
@@ -3583,7 +3661,8 @@ namespace colby::engine {
 			const auto first = static_cast<std::uint32_t>(placements.size());
 			placements.push_back(staged[entry.at]);
 			if (!list.empty() && list.back().mesh == entry.mesh && list.back().material == entry.material &&
-				list.back().level == static_cast<std::uint8_t>(entry.level) && list.back().small == entry.small) {
+				list.back().level == static_cast<std::uint8_t>(entry.level) && list.back().ambient == entry.ambient &&
+				list.back().small == entry.small) {
 				list.back().count += 1;
 			} else {
 				list.push_back(Batch{
@@ -3593,6 +3672,7 @@ namespace colby::engine {
 					.count = 1,
 					.level = static_cast<std::uint8_t>(entry.level),
 					.blend = entry.blend,
+					.ambient = entry.ambient,
 					.small = entry.small,
 				});
 			}
@@ -3651,6 +3731,8 @@ namespace colby::engine {
 					.level = batch.level,
 					.blend = batch.blend,
 					.skinned = false,
+					.small = batch.small,
+					.ambient = batch.ambient,
 				};
 				if (batch.mesh < impl.meshes.size()) {
 					const GpuMesh& mesh = impl.meshes[batch.mesh];
@@ -3735,6 +3817,15 @@ namespace colby::engine {
 			tuning.counts[1] = cover_levels_over(impl.width, impl.height);
 			if (auto written = write_host_buffer(allocator, impl.cover_tuning, &tuning, sizeof(tuning),
 												 "writing the cover tuning");
+				!written) {
+				return std::unexpected(written.error());
+			}
+		}
+
+		if (!impl.lightmap_written.empty()) {
+			if (auto written = write_host_buffer(allocator, impl.places_buffer, impl.lightmap_written.data(),
+												 impl.lightmap_written.size() * LIGHTMAP_PLACE_BYTES,
+												 "writing the lightmap places");
 				!written) {
 				return std::unexpected(written.error());
 			}
@@ -4328,6 +4419,9 @@ namespace colby::engine {
 			}
 			if (batch.blend == Blend::Alpha) {
 				return impl.blended_pipeline.get();
+			}
+			if (batch.ambient == AMBIENT_LIGHTMAP) {
+				return batch.blend == Blend::Mask ? impl.masked_baked_pipeline.get() : impl.baked_pipeline.get();
 			}
 			return batch.blend == Blend::Mask ? impl.masked_pipeline.get() : impl.opaque_pipeline.get();
 		};
@@ -4971,6 +5065,35 @@ namespace colby::engine {
 				instance[word] = (*words)[(index * 8U) + word];
 			}
 			out.instance_words.push_back(instance);
+		}
+		return out;
+	}
+
+	core::Result<LightmapReadback> SceneRenderer::lightmap_readback() const {
+		const Impl& impl = *impl_;
+		LightmapReadback out{};
+		out.reading = impl.lightmap_reading;
+		out.source_slot = impl.lightmap_slot;
+		out.source_revision = impl.lightmap_revision;
+		out.width = impl.lightmap_width;
+		out.height = impl.lightmap_height;
+		out.handed = static_cast<std::uint32_t>(impl.lightmap_written.size());
+		out.capacity = core::abi::MAX_ENTITIES;
+		out.rebinds = impl.lightmap_rebinds;
+		if (out.handed == 0) {
+			return out;
+		}
+		auto words = buffer_words(impl, impl.places_buffer, out.handed * 4U, "reading the lightmap places");
+		if (!words) {
+			return std::unexpected(words.error());
+		}
+		out.place_words.reserve(out.handed);
+		for (std::uint32_t index = 0; index < out.handed; ++index) {
+			std::array<std::uint32_t, 4> place{};
+			for (std::uint32_t word = 0; word < 4U; ++word) {
+				place[word] = (*words)[(index * 4U) + word];
+			}
+			out.place_words.push_back(place);
 		}
 		return out;
 	}

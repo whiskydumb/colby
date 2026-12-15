@@ -66,6 +66,7 @@ namespace colby::runtime {
 		constexpr std::string_view COVER_DIFF_FLAG = "--cover-diff";
 		constexpr std::string_view STREW_DIFF_FLAG = "--strew-diff";
 		constexpr std::string_view SPARKS_DIFF_FLAG = "--sparks-diff";
+		constexpr std::string_view LIGHTMAP_DIFF_FLAG = "--lightmap-diff";
 		constexpr std::string_view STEPS_FLAG = "--steps";
 
 		struct Options {
@@ -88,6 +89,7 @@ namespace colby::runtime {
 			bool cover_diff = false;
 			bool strew_diff = false;
 			bool sparks_diff = false;
+			bool lightmap_diff = false;
 			bool steps_mode = false;
 			std::uint32_t steps = 0;
 		};
@@ -197,6 +199,11 @@ namespace colby::runtime {
 
 				if (word == SPARKS_DIFF_FLAG) {
 					options.sparks_diff = true;
+					continue;
+				}
+
+				if (word == LIGHTMAP_DIFF_FLAG) {
+					options.lightmap_diff = true;
 					continue;
 				}
 
@@ -1820,6 +1827,93 @@ namespace colby::runtime {
 			return {};
 		}
 
+		void append_lightmap_numeric(std::string& numeric, std::string_view label,
+									 const engine::LightmapReadback& lightmap, const engine::SceneDrawReadback& draw) {
+			numeric += std::format("{} reading {} slot {} revision {} width {} height {} handed {} capacity {}\n",
+								   label, lightmap.reading ? 1U : 0U, lightmap.source_slot, lightmap.source_revision,
+								   lightmap.width, lightmap.height, lightmap.handed, lightmap.capacity);
+			for (std::size_t index = 0; index < lightmap.place_words.size(); ++index) {
+				const auto& words = lightmap.place_words[index];
+				numeric += std::format("{}_place {} {:x} {:x} {:x} {:x}\n", label, index, words[0], words[1], words[2],
+									   words[3]);
+			}
+			const auto append_batches = [&numeric, label](std::string_view count_kind, std::string_view entry_kind,
+														  const auto& batches) {
+				numeric += std::format("{}_{}_batches {}\n", label, count_kind, batches.size());
+				for (std::size_t index = 0; index < batches.size(); ++index) {
+					const auto& batch = batches[index];
+					numeric += std::format("{}_{} {} mesh {} material {} level {} first {} count {} blend {} skinned "
+										   "{} small {} ambient {}\n",
+										   label, entry_kind, index, batch.mesh, batch.material,
+										   static_cast<std::uint32_t>(batch.level), batch.first, batch.count,
+										   static_cast<std::uint32_t>(batch.blend), batch.skinned ? 1U : 0U,
+										   batch.small ? 1U : 0U, batch.ambient);
+				}
+			};
+			append_batches("solid", "batch", draw.solid);
+			append_batches("blended", "blended_batch", draw.blended);
+		}
+
+		[[nodiscard]] core::Result<> lightmap_diff() {
+			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!opened) {
+				return std::unexpected(opened.error());
+			}
+			COLBY_DEFER(SDL_Quit());
+			const engine::SceneDescription scene = engine::lightmap_scene_description();
+			auto actual = opened->capture->render(scene);
+			if (!actual) {
+				return std::unexpected(actual.error());
+			}
+			auto lightmap = opened->capture->lightmap_readback();
+			if (!lightmap) {
+				return std::unexpected(lightmap.error());
+			}
+			std::string numeric =
+				std::format("scene_lightmap_numeric version 1\nsize 1280 720\nentities {}\n", scene.entities.size());
+			for (std::size_t index = 0; index < scene.entities.size(); ++index) {
+				const auto& baking = scene.entities[index].baking;
+				numeric += std::format("entity {} baking {} {} {} {} {}\n", index, baking.skip, baking.left, baking.top,
+									   baking.width, baking.height);
+			}
+			append_lightmap_numeric(numeric, "main", *lightmap, opened->capture->draw_readback());
+
+			auto off_capture = create_numeric_capture(*opened->gpu, WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!off_capture) {
+				return std::unexpected(off_capture.error());
+			}
+			engine::SceneDescription off_scene = scene;
+			off_scene.lightmap_enabled = false;
+			auto off_picture = (*off_capture)->render(off_scene);
+			if (!off_picture) {
+				return std::unexpected(off_picture.error());
+			}
+			auto off_lightmap = (*off_capture)->lightmap_readback();
+			if (!off_lightmap) {
+				return std::unexpected(off_lightmap.error());
+			}
+			append_lightmap_numeric(numeric, "off", *off_lightmap, (*off_capture)->draw_readback());
+
+			if (const auto checked = exact_numeric_text(
+					std::filesystem::path("tests") / "golden" / "scene_lightmap.txt", numeric, "lightmap");
+				!checked) {
+				return std::unexpected(checked.error());
+			}
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_lightmap.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			if (const auto diffed = finish_picture_diff(*expected, *actual, "scene_lightmap_actual.png",
+														"scene_lightmap_diff.png", "lightmap");
+				!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			return {};
+		}
+
 		[[nodiscard]] core::Result<> strew_diff() {
 			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
 			if (!opened) {
@@ -1947,6 +2041,9 @@ namespace colby::runtime {
 		}
 		if (options.sparks_diff) {
 			return sparks_diff();
+		}
+		if (options.lightmap_diff) {
+			return lightmap_diff();
 		}
 
 		if (options.steps_mode) {

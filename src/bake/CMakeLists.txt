@@ -1,4 +1,4 @@
-add_library(colby_bake STATIC bake.cpp)
+add_library(colby_bake STATIC atlas.cpp bake.cpp)
 add_library(colby::bake ALIAS colby_bake)
 
 target_include_directories(colby_bake PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

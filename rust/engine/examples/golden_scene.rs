@@ -17,20 +17,24 @@
 
 use std::{fmt::Write as _, path::Path, process::ExitCode};
 
+use colby_bake::{atlas::Atlas, scene::Scene as BakeScene};
 use colby_core::{
 	abi::{
-		Decal, Emitter, EmitterKind, Light, LightKind, Material, MeshData, MeshId, Pose,
-		Renderable, STREWING, SkinVertex, Spark, SparkBlend, Strewing, Terrain, Texel,
-		TextureData, TextureId, Transform, World,
+		BAKING, Baking, Decal, Emitter, EmitterKind, Light, LightKind, Material, MeshData,
+		MeshId, Pose, Renderable, STREWING, SkinVertex, Spark, SparkBlend, Strewing, Terrain,
+		Texel, TextureData, TextureId, Transform, World,
 		cvar::Value,
 		material::{Blend, MaterialId},
 		mesh,
+		physics::{Body, BodyKind, Shape},
 		post::ToneMap,
 		registry::Entry,
 		skeleton::{Bone, SkeletonData},
 		strew::{Key, Layout, lay_out},
 	},
 	glam::{Mat4, Quat, Vec3},
+	unwrap,
+	utils::half::half,
 };
 use colby_engine::{Capture, Gpu, Image, cull, detail, wgpu::Backends};
 
@@ -1778,14 +1782,13 @@ fn strew_world() -> World {
 		..Terrain::of(17)
 	}
 	.build();
-	let ground_material = world.materials.insert(
-		"test/strew_ground",
-		Material {
+	let ground_material = world
+		.materials
+		.insert("test/strew_ground", Material {
 			base_color: Vec3::new(0.23, 0.32, 0.18),
 			roughness: 0.92,
 			..Material::DEFAULT
-		},
-	);
+		});
 	let ground_mesh = world
 		.meshes
 		.insert("test/strew_ground", ground_data.clone());
@@ -1801,35 +1804,32 @@ fn strew_world() -> World {
 	let copy_mesh = world
 		.meshes
 		.insert("test/strew_cube", copies.clone());
-	let grass = world.materials.insert(
-		"test/strew_grass",
-		Material {
+	let grass = world
+		.materials
+		.insert("test/strew_grass", Material {
 			base_color: Vec3::new(0.12, 0.72, 0.16),
 			roughness: 0.78,
 			..Material::DEFAULT
-		},
-	);
+		});
 	let cutout_picture = world
 		.textures
 		.insert("test/strew_cutout", cutout_texture());
-	let cutout = world.materials.insert(
-		"test/strew_masked",
-		Material {
+	let cutout = world
+		.materials
+		.insert("test/strew_masked", Material {
 			blend: Blend::Mask,
 			base_color: Vec3::new(0.95, 0.55, 0.12),
 			roughness: 0.66,
 			albedo: cutout_picture,
 			..Material::DEFAULT
-		},
-	);
-	let glass = world.materials.insert(
-		"test/strew_glass",
-		Material {
+		});
+	let glass = world
+		.materials
+		.insert("test/strew_glass", Material {
 			blend: Blend::Alpha,
 			opacity: 0.55,
 			..Material::DEFAULT
-		},
-	);
+		});
 
 	let floor = world.entities.spawn_at(Transform {
 		position: Vec3::new(1.0, -0.5, 2.0),
@@ -1870,22 +1870,19 @@ fn strew_world() -> World {
 		}
 		let revision = |mesh| world.meshes.get(mesh).map_or(0, Entry::revision);
 		let laid = lay_out(&ground_data, &rule, &local, copies.bounds(), None);
-		world.strewn.put(
-			strewn.slot(),
-			Layout {
-				entity: strewn,
-				key: Key {
-					rule,
-					ground: (ground_mesh, revision(ground_mesh)),
-					mesh: (copy_mesh, revision(copy_mesh)),
-					local,
-					mask: 0,
-				},
-				laid,
-				solid: MeshId::NONE,
-				revision: 0,
+		world.strewn.put(strewn.slot(), Layout {
+			entity: strewn,
+			key: Key {
+				rule,
+				ground: (ground_mesh, revision(ground_mesh)),
+				mesh: (copy_mesh, revision(copy_mesh)),
+				local,
+				mask: 0,
 			},
-		);
+			laid,
+			solid: MeshId::NONE,
+			revision: 0,
+		});
 	};
 	lay(&mut world, 11, 0.25, 38.0, grass, Vec3::new(0.9, 1.0, 0.8));
 	lay(&mut world, 23, 0.11, 34.0, cutout, Vec3::new(1.0, 0.9, 0.7));
@@ -1915,7 +1912,8 @@ fn write_strew(gpu: &Gpu) -> Result<(), String> {
 	let buffers = scene.strew_buffer_values();
 	let (width, height) = SIZE;
 	let mut text = format!(
-		"scene_strew_numeric version 1\nsize {width} {height}\npieces {pieces} patches {patches}\n"
+		"scene_strew_numeric version 1\nsize {width} {height}\npieces {pieces} patches \
+		 {patches}\n"
 	);
 	let picture_runs = runs.first().copied().unwrap_or(0) as usize;
 	writeln!(text, "runs {picture_runs}").expect("a string writes itself");
@@ -1923,7 +1921,8 @@ fn write_strew(gpu: &Gpu) -> Result<(), String> {
 		let at = 1 + index * 9;
 		writeln!(
 			text,
-			"run {index} slot {} mesh {} material {} level {} first {} count {} masked {} probed {}",
+			"run {index} slot {} mesh {} material {} level {} first {} count {} masked {} \
+			 probed {}",
 			runs[at],
 			runs[at + 2],
 			runs[at + 3],
@@ -1942,7 +1941,8 @@ fn write_strew(gpu: &Gpu) -> Result<(), String> {
 		let at = shadow_at + 1 + index * 9;
 		writeln!(
 			text,
-			"shadow {index} map {} slot {} mesh {} material {} level {} first {} count {} masked {} probed {}",
+			"shadow {index} map {} slot {} mesh {} material {} level {} first {} count {} \
+			 masked {} probed {}",
 			runs[at + 1],
 			runs[at],
 			runs[at + 2],
@@ -1960,7 +1960,8 @@ fn write_strew(gpu: &Gpu) -> Result<(), String> {
 		let at = index * 7;
 		writeln!(
 			text,
-			"buffer slot {} copies {} room {} revision {} digest_low {} digest_high {} refused {}",
+			"buffer slot {} copies {} room {} revision {} digest_low {} digest_high {} refused \
+			 {}",
 			buffers[at],
 			buffers[at + 1],
 			buffers[at + 2],
@@ -2043,7 +2044,13 @@ fn sparks_world(empty: bool) -> World {
 			(cool, Vec3::new(0.0, -0.70, 0.50), 0.25, 1.0),
 		] {
 			assert!(
-				world.sparks.push(Spark { position, velocity: Vec3::ZERO, age, life, owner }),
+				world.sparks.push(Spark {
+					position,
+					velocity: Vec3::ZERO,
+					age,
+					life,
+					owner
+				}),
 				"the harness pool has room"
 			);
 		}
@@ -2081,7 +2088,8 @@ fn append_spark_numbers(text: &mut String, label: &str, scene: &mut colby_engine
 		let at = index * 8;
 		writeln!(
 			text,
-			"{label}_instance {index} position {:x} {:x} {:x} size {:x} color {:x} {:x} {:x} {:x}",
+			"{label}_instance {index} position {:x} {:x} {:x} size {:x} color {:x} {:x} {:x} \
+			 {:x}",
 			words[at],
 			words[at + 1],
 			words[at + 2],
@@ -2121,6 +2129,239 @@ fn write_sparks(gpu: &Gpu) -> Result<(), String> {
 	std::fs::write(format!("{GOLDEN_DIR}/scene_sparks.txt"), text)
 		.map_err(|error| format!("the sparks numbers write themselves: {error}"))?;
 	println!("wrote {GOLDEN_DIR}/scene_sparks.png and scene_sparks.txt");
+	Ok(())
+}
+
+/// A quadrant-colored baked-light picture, byte-identical to the C++ harness's.
+fn lightmap_picture(atlas: &Atlas, rects: &[(u32, colby_bake::atlas::Rect)]) -> TextureData {
+	let width = usize::try_from(atlas.width()).expect("the atlas is small");
+	let height = usize::try_from(atlas.height()).expect("the atlas is small");
+	let mut bytes = vec![0; width * height * 8];
+	let write_half = |bytes: &mut [u8], at: usize, value: f32| {
+		bytes[at..at + 2].copy_from_slice(&half(value).to_le_bytes());
+	};
+	for (index, (_, rect)) in rects.iter().enumerate() {
+		for y in 0..rect.height {
+			for x in 0..rect.width {
+				let at = (usize::try_from(rect.top + y).expect("small") * width
+					+ usize::try_from(rect.left + x).expect("small"))
+					* 8;
+				write_half(&mut bytes, at, if x * 2 >= rect.width { 0.75 } else { 0.25 });
+				write_half(&mut bytes, at + 2, if y * 2 >= rect.height { 0.75 } else { 0.25 });
+				write_half(&mut bytes, at + 4, match index % 3 {
+					| 0 => 1.0,
+					| 1 => 0.5,
+					| _ => 0.25,
+				});
+				write_half(&mut bytes, at + 6, 1.0);
+			}
+		}
+	}
+	TextureData {
+		width: atlas.width(),
+		height: atlas.height(),
+		faces: 1,
+		texel: Texel::Rgba16Float,
+		levels: vec![bytes],
+	}
+}
+
+/// The lightmap golden world: the shadow scene with SSAO, explicit skip, moving
+/// parent/child and glass controls, and places laid out by the real bake scene.
+fn lightmap_world() -> World {
+	let mut world = shadow_world();
+	world
+		.cvars
+		.var("r.lightmap", Value::Bool(true), "");
+	assert!(world.cvars.set("r.occlusion", "1"), "r.occlusion takes 1");
+	assert!(world.cvars.set("r.cover", "false"), "r.cover takes false");
+	world.ambient = Vec3::splat(0.04);
+
+	let entities: Vec<_> = world.entities.iter().map(|(id, ..)| id).collect();
+	let rough_blue = entities[3];
+	let steel = entities[5];
+	world
+		.entities
+		.record_mut(&BAKING, rough_blue)
+		.expect("the baking record exists")
+		.skip = 1;
+	world.bodies.spawn(
+		Body::new(BodyKind::Dynamic, Shape::cuboid(Vec3::splat(0.35)), Transform::IDENTITY)
+			.driving(steel),
+	);
+
+	let glass = world
+		.materials
+		.insert("test/lightmap_glass", Material {
+			blend: Blend::Alpha,
+			base_color: Vec3::new(0.1, 0.7, 1.0),
+			opacity: 0.45,
+			..Material::DEFAULT
+		});
+	let pane = world.entities.spawn_at(Transform {
+		position: Vec3::new(1.2, 0.45, 2.2),
+		scale: Vec3::splat(0.5),
+		..Transform::IDENTITY
+	});
+	world
+		.entities
+		.set_renderable(pane, Renderable::of(MeshId::CUBE, glass, Vec3::ONE));
+	{
+		let baking = world
+			.entities
+			.record_mut(&BAKING, pane)
+			.expect("the baking record exists");
+		baking.left = 1;
+		baking.top = 1;
+		baking.width = 2;
+		baking.height = 2;
+	}
+
+	let riding = world.entities.spawn_at(Transform {
+		position: Vec3::new(1.4, 0.0, 0.0),
+		scale: Vec3::splat(0.25),
+		..Transform::IDENTITY
+	});
+	world.entities.set_renderable(
+		riding,
+		Renderable::of(MeshId::CUBE, world.materials.find("smooth_red"), Vec3::ONE),
+	);
+	assert!(world.entities.set_parent(riding, steel), "the rider takes its parent");
+
+	let bake_scene = BakeScene::of(&world);
+	let atlas = Atlas::of(&bake_scene, unwrap::TEXELS).expect("the harness lightmap fits");
+	let mut rects = Vec::new();
+	for (piece_index, piece) in bake_scene.pieces().iter().enumerate() {
+		let piece_index = u32::try_from(piece_index).expect("few pieces");
+		let Some(rect) = atlas.place(piece_index) else {
+			continue;
+		};
+		let baking = world
+			.entities
+			.record_mut(&BAKING, piece.entity)
+			.expect("the baking record exists");
+		baking.left = i32::try_from(rect.left).expect("small");
+		baking.top = i32::try_from(rect.top).expect("small");
+		baking.width = i32::try_from(rect.width).expect("small");
+		baking.height = i32::try_from(rect.height).expect("small");
+		rects.push((piece_index, rect));
+	}
+	let picture = lightmap_picture(&atlas, &rects);
+	world.lightmap = world.textures.insert("test/lightmap", picture);
+	world
+}
+fn append_lightmap_numbers(text: &mut String, label: &str, scene: &colby_engine::Scene) {
+	let values = scene.lightmap_values();
+	writeln!(
+		text,
+		"{label} reading {} slot {} revision {} width {} height {} handed {} capacity {}",
+		values[0], values[1], values[2], values[3], values[4], values[5], values[6]
+	)
+	.expect("a string writes itself");
+	for index in 0..usize::try_from(values[5]).unwrap_or(0) {
+		let at = 7 + index * 4;
+		writeln!(
+			text,
+			"{label}_place {index} {:x} {:x} {:x} {:x}",
+			values[at],
+			values[at + 1],
+			values[at + 2],
+			values[at + 3]
+		)
+		.expect("a string writes itself");
+	}
+
+	let batches = scene.scene_batch_values();
+	let solids = usize::try_from(batches[0]).unwrap_or(0);
+	writeln!(text, "{label}_solid_batches {solids}").expect("a string writes itself");
+	for index in 0..solids {
+		let at = 1 + index * 9;
+		writeln!(
+			text,
+			"{label}_batch {index} mesh {} material {} level {} first {} count {} blend {} \
+			 skinned {} small {} ambient {}",
+			batches[at],
+			batches[at + 1],
+			batches[at + 2],
+			batches[at + 3],
+			batches[at + 4],
+			batches[at + 5],
+			batches[at + 6],
+			batches[at + 7],
+			batches[at + 8]
+		)
+		.expect("a string writes itself");
+	}
+	let blended_at = 1 + solids * 9;
+	let blended = usize::try_from(batches[blended_at]).unwrap_or(0);
+	writeln!(text, "{label}_blended_batches {blended}").expect("a string writes itself");
+	for index in 0..blended {
+		let at = blended_at + 1 + index * 9;
+		writeln!(
+			text,
+			"{label}_blended_batch {index} mesh {} material {} level {} first {} count {} blend \
+			 {} skinned {} small {} ambient {}",
+			batches[at],
+			batches[at + 1],
+			batches[at + 2],
+			batches[at + 3],
+			batches[at + 4],
+			batches[at + 5],
+			batches[at + 6],
+			batches[at + 7],
+			batches[at + 8]
+		)
+		.expect("a string writes itself");
+	}
+}
+
+/// The lightmap golden, cold, with exact placement, batch and upload numbers.
+fn write_lightmap(gpu: &Gpu) -> Result<(), String> {
+	let mut world = lightmap_world();
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the lightmap capture does not open: {error}"))?;
+	let image = capture
+		.shoot(&mut world)
+		.map_err(|error| format!("the lightmap picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_lightmap.png")))
+		.map_err(|error| format!("the lightmap picture is not written: {error}"))?;
+	capture.scene_mut().settle();
+
+	let entities: Vec<_> = world.entities.iter().map(|(id, ..)| id).collect();
+	let mut text = format!(
+		"scene_lightmap_numeric version 1\nsize {} {}\nentities {}\n",
+		SIZE.0,
+		SIZE.1,
+		entities.len()
+	);
+	for (index, id) in entities.iter().enumerate() {
+		let baking = world
+			.entities
+			.record(&BAKING, *id)
+			.copied()
+			.unwrap_or(Baking::NONE);
+		writeln!(
+			text,
+			"entity {index} baking {} {} {} {} {}",
+			baking.skip, baking.left, baking.top, baking.width, baking.height
+		)
+		.expect("a string writes itself");
+	}
+	append_lightmap_numbers(&mut text, "main", capture.scene_mut());
+
+	let mut off_world = lightmap_world();
+	assert!(off_world.cvars.set("r.lightmap", "false"), "r.lightmap takes false");
+	let mut off_capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the lightmap control capture does not open: {error}"))?;
+	let _ = off_capture
+		.shoot(&mut off_world)
+		.map_err(|error| format!("the lightmap control picture does not come back: {error}"))?;
+	append_lightmap_numbers(&mut text, "off", off_capture.scene_mut());
+
+	std::fs::write(format!("{GOLDEN_DIR}/scene_lightmap.txt"), text)
+		.map_err(|error| format!("the lightmap numbers write themselves: {error}"))?;
+	println!("wrote {GOLDEN_DIR}/scene_lightmap.png and scene_lightmap.txt");
 	Ok(())
 }
 
@@ -2381,6 +2622,9 @@ fn run() -> Result<(), String> {
 	}
 	if std::env::args().any(|argument| argument == "--sparks") {
 		return write_sparks(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--lightmap") {
+		return write_lightmap(&gpu);
 	}
 	write_pbr(&gpu)?;
 	write_shadows(&gpu)?;

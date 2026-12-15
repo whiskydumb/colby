@@ -43,10 +43,14 @@ namespace colby::engine {
 		bool hidden = false;
 		/// what it shines, when it shines anything.
 		core::abi::Light light = core::abi::Light::NONE;
+		/// where a bake put its light; synthetic harnesses fill this through the ported atlas logic.
+		core::abi::Baking baking = core::abi::Baking::NONE;
 		/// what it paints onto the surfaces inside its box.
 		core::abi::Decal decal = core::abi::Decal::NONE;
 		/// whether it carries an emitter record, even one whose kind is none.
 		bool has_emitter = false;
+		/// whether a non-static body drives it; harness-only input to the ported bake filter.
+		bool moving = false;
 		/// what it throws, when it throws particles.
 		core::abi::Emitter emitter = core::abi::Emitter::NONE;
 		/// whether decals landing on it are painted into its surface.
@@ -65,6 +69,10 @@ namespace colby::engine {
 		core::abi::Meshes meshes;
 		core::abi::Textures textures;
 		core::abi::Materials materials;
+		/// the world's flat baked-light picture, or NONE for a world nobody baked.
+		core::abi::TextureId lightmap = core::abi::TextureId::NONE;
+		/// the `r.lightmap` switch; off binds the texel of nothing and hands no places out.
+		bool lightmap_enabled = true;
 		/// pose storage a harness can fill in place; used only when `pose_tables` is set.
 		core::abi::Poses pose_storage;
 		core::abi::Skeletons skeleton_storage;
@@ -151,6 +159,9 @@ namespace colby::engine {
 		std::uint8_t level = 0;
 		core::abi::Blend blend = core::abi::Blend::Opaque;
 		bool skinned = false;
+		bool small = false;
+		/// 0 sky, 1 lightmap, 2 probes; probes are structurally absent in this milestone.
+		std::uint32_t ambient = 0;
 	};
 
 	/// the flattened batches of the last frame, split exactly as the passes draw them.
@@ -224,6 +235,19 @@ namespace colby::engine {
 		std::vector<std::array<std::uint32_t, 8>> instance_words;
 	};
 
+	/// the integer and bit-level lightmap state of the last frame.
+	struct LightmapReadback {
+		bool reading = false;
+		std::uint32_t source_slot = UINT32_MAX;
+		std::uint32_t source_revision = 0;
+		std::uint32_t width = 0;
+		std::uint32_t height = 0;
+		std::uint32_t handed = 0;
+		std::uint32_t capacity = 0;
+		std::uint32_t rebinds = 0;
+		std::vector<std::array<std::uint32_t, 4>> place_words;
+	};
+
 	/// the integer outputs of the gpu cover pass, read back after the synchronous frame.
 	struct CoverReadback {
 		bool ran = false;
@@ -293,6 +317,9 @@ namespace colby::engine {
 
 		/// the exact particle upload and draw list of the last frame, for verification harnesses only.
 		[[nodiscard]] core::Result<SparkReadback> sparks_readback() const;
+
+		/// the exact lightmap table/upload state of the last frame, for verification harnesses only.
+		[[nodiscard]] core::Result<LightmapReadback> lightmap_readback() const;
 
 		struct Impl;
 

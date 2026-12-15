@@ -28,6 +28,7 @@ add_test(NAME colby_detail_diff COMMAND colby --detail-diff)
 add_test(NAME colby_cover_diff COMMAND colby --cover-diff)
 add_test(NAME colby_strew_diff COMMAND colby --strew-diff)
 add_test(NAME colby_sparks_diff COMMAND colby --sparks-diff)
+add_test(NAME colby_lightmap_diff COMMAND colby --lightmap-diff)
 add_test(NAME colby_steps_digest COMMAND colby --steps 120)
 
 set_tests_properties(
@@ -49,6 +50,7 @@ set_tests_properties(
 	colby_cover_diff
 	colby_strew_diff
 	colby_sparks_diff
+	colby_lightmap_diff
 	colby_steps_digest
 	PROPERTIES
 		TIMEOUT 30
@@ -71,3 +73,4 @@ set_tests_properties(colby_detail_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOU
 set_tests_properties(colby_cover_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 set_tests_properties(colby_strew_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 set_tests_properties(colby_sparks_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(colby_lightmap_diff PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
