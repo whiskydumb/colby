@@ -1,0 +1,14 @@
+scene_sparks_numeric version 1
+size 1280 720
+main runs 3 instances 7 capacity 512 pipelines 2
+main_run 0 blend 0 texture 0 first 0 count 2
+main_run 1 blend 0 texture 3 first 2 count 2
+main_run 2 blend 1 texture 0 first 4 count 3
+main_instance 0 position bdcccccd 3fb33333 be4ccccd size 0 color 3e4ccccd 3f800000 3eb33333 0
+main_instance 1 position 3ee66666 3faccccd be99999a size 3dccccce color 3f19999a 3f200000 3f133333 3f19999a
+main_instance 2 position bf4ccccd 3f8ccccd 3e4ccccd size 3eb33333 color 3f433333 3e4ccccd 3e933333 3f4ccccd
+main_instance 3 position 3f400000 3f933333 3dcccccd size 3f11eb85 color 3e75c290 3e9eb852 3f4f5c29 3ef60188
+main_instance 4 position beb33333 3f800000 3ecccccd size 3ef5c28f color 3f747ae1 3f5a3d71 3e451eb9 3f000000
+main_instance 5 position 3e19999a 3f800000 3ecccccd size 3e99999a color 3f0ccccd 3f600000 3f133334 3f800000
+main_instance 6 position 0 bf333333 3f000000 size 3ecccccd color 3f466666 3f5ccccd 3eb9999a 3f800000
+empty runs 0 instances 0 capacity 512 pipelines 0

@@ -19,15 +19,16 @@ use std::{fmt::Write as _, path::Path, process::ExitCode};
 
 use colby_core::{
 	abi::{
-		Decal, Light, LightKind, Material, MeshData, MeshId, Pose, Renderable, STREWING, SkinVertex,
-		Strewing, Terrain, Texel, TextureData, Transform, World,
+		Decal, Emitter, EmitterKind, Light, LightKind, Material, MeshData, MeshId, Pose,
+		Renderable, STREWING, SkinVertex, Spark, SparkBlend, Strewing, Terrain, Texel,
+		TextureData, TextureId, Transform, World,
 		cvar::Value,
 		material::{Blend, MaterialId},
 		mesh,
-		registry::Entry,
-		strew::{Key, Layout, lay_out},
 		post::ToneMap,
+		registry::Entry,
 		skeleton::{Bone, SkeletonData},
+		strew::{Key, Layout, lay_out},
 	},
 	glam::{Mat4, Quat, Vec3},
 };
@@ -1976,6 +1977,153 @@ fn write_strew(gpu: &Gpu) -> Result<(), String> {
 	Ok(())
 }
 
+/// The base golden plus a hand-filled particle pool: both blend rows, an
+/// interleaved pool order, two textures after clamping, a parent-hidden cloud,
+/// a kind-of-none emitter and one particle the floor occludes.
+fn sparks_world(empty: bool) -> World {
+	let (mut world, _) = golden_world();
+	assert!(world.cvars.set("r.cover", "false"), "r.cover takes false");
+	let checker = world.textures.find("checker");
+
+	let warm = world.entities.spawn();
+	let mut additive = Emitter::point(10.0, 1.0);
+	additive.blend = SparkBlend::Additive;
+	additive.texture = checker;
+	additive.size = 0.25;
+	additive.size_end = 0.65;
+	additive.color = Vec3::new(1.0, 0.15, 0.05);
+	additive.color_end = Vec3::new(0.05, 0.35, 1.0);
+	additive.opacity = 0.8;
+	assert!(world.entities.set_emitter(warm, additive));
+
+	let cool = world.entities.spawn();
+	let mut alpha = Emitter::cone(10.0, 1.0, 0.3);
+	alpha.blend = SparkBlend::Alpha;
+	alpha.texture = TextureId::NONE;
+	alpha.size = 0.5;
+	alpha.size_end = 0.1;
+	alpha.color = Vec3::new(1.0, 0.85, 0.15);
+	alpha.color_end = Vec3::new(0.1, 0.9, 1.0);
+	alpha.opacity = 1.2;
+	assert!(world.entities.set_emitter(cool, alpha));
+
+	let parent = world.entities.spawn();
+	assert!(world.entities.set_emitter(parent, Emitter::NONE));
+	assert!(world.entities.set_hidden(parent, true));
+	let hidden = world.entities.spawn();
+	let mut hidden_emitter = Emitter::point(10.0, 1.0);
+	hidden_emitter.size = 0.7;
+	hidden_emitter.size_end = 0.7;
+	assert!(world.entities.set_emitter(hidden, hidden_emitter));
+	assert!(world.entities.set_parent(hidden, parent));
+
+	let off = world.entities.spawn();
+	let stopped = Emitter {
+		kind: EmitterKind::None,
+		blend: SparkBlend::Additive,
+		texture: TextureId::new(900),
+		size: -0.2,
+		size_end: 0.4,
+		color: Vec3::new(0.2, 1.0, 0.35),
+		color_end: Vec3::new(1.0, 0.25, 0.8),
+		opacity: 0.6,
+		..Emitter::NONE
+	};
+	assert!(world.entities.set_emitter(off, stopped));
+
+	if !empty {
+		for (owner, position, age, life) in [
+			(cool, Vec3::new(-0.35, 1.00, 0.40), 0.05, 1.0),
+			(warm, Vec3::new(-0.80, 1.10, 0.20), 0.25, 1.0),
+			(hidden, Vec3::new(0.00, 2.00, 0.00), 0.50, 1.0),
+			(cool, Vec3::new(0.15, 1.00, 0.40), 0.50, 1.0),
+			(warm, Vec3::new(0.75, 1.15, 0.10), 0.80, 1.0),
+			(off, Vec3::new(-0.10, 1.40, -0.20), 0.0, 1.0),
+			(off, Vec3::new(0.45, 1.35, -0.30), 0.5, 1.0),
+			(cool, Vec3::new(0.0, -0.70, 0.50), 0.25, 1.0),
+		] {
+			assert!(
+				world.sparks.push(Spark { position, velocity: Vec3::ZERO, age, life, owner }),
+				"the harness pool has room"
+			);
+		}
+	}
+	world
+}
+
+fn append_spark_numbers(text: &mut String, label: &str, scene: &mut colby_engine::Scene) {
+	scene.settle();
+	let runs = scene.spark_run_values();
+	let words = scene.spark_instance_words();
+	let run_count = runs.first().copied().unwrap_or(0) as usize;
+	writeln!(
+		text,
+		"{label} runs {} instances {} capacity {} pipelines {}",
+		run_count,
+		words.len() / 8,
+		scene.spark_capacity(),
+		usize::from(scene.spark_pipelines_built()) * 2
+	)
+	.expect("a string writes itself");
+	for index in 0..run_count {
+		let at = 1 + index * 4;
+		writeln!(
+			text,
+			"{label}_run {index} blend {} texture {} first {} count {}",
+			runs[at],
+			runs[at + 1],
+			runs[at + 2],
+			runs[at + 3]
+		)
+		.expect("a string writes itself");
+	}
+	for index in 0..words.len() / 8 {
+		let at = index * 8;
+		writeln!(
+			text,
+			"{label}_instance {index} position {:x} {:x} {:x} size {:x} color {:x} {:x} {:x} {:x}",
+			words[at],
+			words[at + 1],
+			words[at + 2],
+			words[at + 3],
+			words[at + 4],
+			words[at + 5],
+			words[at + 6],
+			words[at + 7]
+		)
+		.expect("a string writes itself");
+	}
+}
+
+fn write_sparks(gpu: &Gpu) -> Result<(), String> {
+	let mut world = sparks_world(false);
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the sparks capture does not open: {error}"))?;
+	let image = capture
+		.shoot(&mut world)
+		.map_err(|error| format!("the sparks picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_sparks.png")))
+		.map_err(|error| format!("the sparks picture is not written: {error}"))?;
+
+	let (width, height) = SIZE;
+	let mut text = format!("scene_sparks_numeric version 1\nsize {width} {height}\n");
+	append_spark_numbers(&mut text, "main", capture.scene_mut());
+
+	let mut empty_world = sparks_world(true);
+	let mut empty_capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the empty sparks capture does not open: {error}"))?;
+	let _ = empty_capture
+		.shoot(&mut empty_world)
+		.map_err(|error| format!("the empty sparks picture does not come back: {error}"))?;
+	append_spark_numbers(&mut text, "empty", empty_capture.scene_mut());
+
+	std::fs::write(format!("{GOLDEN_DIR}/scene_sparks.txt"), text)
+		.map_err(|error| format!("the sparks numbers write themselves: {error}"))?;
+	println!("wrote {GOLDEN_DIR}/scene_sparks.png and scene_sparks.txt");
+	Ok(())
+}
+
 /// The materials and geometry golden, cold.
 fn write_pbr(gpu: &Gpu) -> Result<(), String> {
 	let (mut world, ids) = golden_world();
@@ -2230,6 +2378,9 @@ fn run() -> Result<(), String> {
 	}
 	if std::env::args().any(|argument| argument == "--strew") {
 		return write_strew(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--sparks") {
+		return write_sparks(&gpu);
 	}
 	write_pbr(&gpu)?;
 	write_shadows(&gpu)?;

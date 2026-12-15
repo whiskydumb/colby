@@ -201,6 +201,7 @@ namespace colby::engine {
 		constexpr float HAZE_REACH = 64.0F;
 		constexpr float FOCUS_MAX_BLUR = 64.0F;
 		constexpr float FOCUS_MIN_RANGE = 1.0e-4F;
+		constexpr std::size_t SPARK_INITIAL_CAPACITY = 512;
 
 		/// one mip chain waiting for its copy into device memory.
 		struct UploadedTexture {
@@ -255,6 +256,37 @@ namespace colby::engine {
 			VmaBuffer numbers;
 			std::uint32_t revision = UINT32_MAX;
 			std::array<BoundTexture, 5> pictures{};
+		};
+
+		/// one particle exactly as the vertex stage receives it.
+		struct SparkInstance {
+			float position[3]{};
+			float size = 0.0F;
+			float color[4]{};
+		};
+		static_assert(sizeof(SparkInstance) == 32);
+
+		/// one contiguous particle drawing, in the renderer's own numbering.
+		struct SparkRun {
+			core::abi::SparkBlend blend = core::abi::SparkBlend::Additive;
+			std::uint32_t texture = 0;
+			std::uint32_t first = 0;
+			std::uint32_t count = 0;
+		};
+
+		/// a frame's cloud, laid out as instances sorted into runs, with no device in it.
+		struct SparkCloud {
+			std::vector<SparkInstance> sorted;
+			std::vector<SparkRun> runs;
+			std::vector<SparkInstance> unsorted;
+			std::vector<std::pair<std::uint32_t, std::uint32_t>> keys;
+			std::vector<std::uint8_t> shown;
+		};
+
+		/// one picture's particle descriptor set and the upload it points at.
+		struct SparkPictureGroup {
+			VkDescriptorSet set = VK_NULL_HANDLE;
+			std::uint32_t revision = UINT32_MAX;
 		};
 
 		struct Batch {
@@ -713,6 +745,83 @@ namespace colby::engine {
 			return true;
 		}
 
+		/// rust Cloud::lay_out over the harness table: pool order, visibility cache, run sort and exact arithmetic.
+		inline void spark_lay_out(const SceneDescription& scene, std::size_t texture_count, SparkCloud& cloud) {
+			cloud.sorted.clear();
+			cloud.runs.clear();
+			cloud.unsorted.clear();
+			cloud.keys.clear();
+			cloud.shown.clear();
+			cloud.shown.resize(scene.entities.size(), 0);
+
+			const auto showing = [&scene, &cloud](core::abi::EntityId owner) {
+				if (owner.slot() >= cloud.shown.size()) {
+					return scene_shown(scene, owner);
+				}
+				std::uint8_t& seen = cloud.shown[owner.slot()];
+				if (seen == 0U) {
+					seen = scene_shown(scene, owner) ? 1U : 2U;
+				}
+				return seen == 1U;
+			};
+
+			for (const core::abi::Spark& spark : scene.sparks.live()) {
+				if (!scene_entity_alive(scene, spark.owner)) {
+					continue;
+				}
+				const SceneEntity& entity = scene.entities[spark.owner.slot()];
+				if (!entity.has_emitter) {
+					continue;
+				}
+				if (!showing(spark.owner)) {
+					continue;
+				}
+				const core::abi::Emitter& emitter = entity.emitter;
+				const float through = spark.through();
+				const std::size_t texture = emitter.texture.slot() < texture_count ? emitter.texture.slot() : 0U;
+				const std::uint32_t blend = core::abi::spark_blend_index(emitter.blend);
+				const std::uint32_t texture_word = texture > UINT32_MAX ? 0U : static_cast<std::uint32_t>(texture);
+				cloud.keys.emplace_back(blend, texture_word);
+
+				SparkInstance instance{};
+				instance.position[0] = spark.position.x;
+				instance.position[1] = spark.position.y;
+				instance.position[2] = spark.position.z;
+				instance.size =
+					core::detail::rust_max(std::fma(emitter.size_end - emitter.size, through, emitter.size), 0.0F);
+				const float red = emitter.color.x + ((emitter.color_end.x - emitter.color.x) * through);
+				const float green = emitter.color.y + ((emitter.color_end.y - emitter.color.y) * through);
+				const float blue = emitter.color.z + ((emitter.color_end.z - emitter.color.z) * through);
+				instance.color[0] = red;
+				instance.color[1] = green;
+				instance.color[2] = blue;
+				instance.color[3] = spark.fade() * core::detail::rust_clamp(emitter.opacity, 0.0F, 1.0F);
+				cloud.unsorted.push_back(instance);
+			}
+
+			std::vector<std::uint32_t> order(cloud.unsorted.size());
+			for (std::uint32_t index = 0; index < order.size(); ++index) {
+				order[index] = index;
+			}
+			// rust spells this as sort_unstable_by_key, but its renderer contract explicitly keeps pool order
+			// inside equal keys; the unstable tie permutation is an implementation accident, not semantics.
+			std::ranges::stable_sort(
+				order, [&cloud](std::uint32_t one, std::uint32_t two) { return cloud.keys[one] < cloud.keys[two]; });
+
+			for (const std::uint32_t at : order) {
+				const auto [blend_word, texture] = cloud.keys[at];
+				const core::abi::SparkBlend blend =
+					blend_word == 1U ? core::abi::SparkBlend::Alpha : core::abi::SparkBlend::Additive;
+				const auto first = static_cast<std::uint32_t>(cloud.sorted.size());
+				cloud.sorted.push_back(cloud.unsorted[at]);
+				if (!cloud.runs.empty() && cloud.runs.back().blend == blend && cloud.runs.back().texture == texture) {
+					cloud.runs.back().count += 1U;
+				} else {
+					cloud.runs.push_back(SparkRun{.blend = blend, .texture = texture, .first = first, .count = 1});
+				}
+			}
+		}
+
 		/// the hierarchy-composed drawn transform over the harness table.
 		[[nodiscard]] std::optional<core::abi::Transform> scene_render_transform(const SceneDescription& scene,
 																				 core::abi::EntityId id) {
@@ -1062,6 +1171,120 @@ namespace colby::engine {
 			}
 			return vkutil::device_handle<VkPipeline, vkDestroyPipeline>(device, held);
 		}
+		/// one particle pipeline: a camera-facing triangle strip, depth-tested and never depth-written.
+		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>> spark_pipeline(VkDevice device, VkPipelineLayout layout,
+																			  VkShaderModule shader, bool additive) {
+			VkVertexInputBindingDescription binding{};
+			binding.binding = 0;
+			binding.stride = sizeof(SparkInstance);
+			binding.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+			std::array<VkVertexInputAttributeDescription, 3> attributes{};
+			attributes[0].location = 0;
+			attributes[0].binding = 0;
+			attributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+			attributes[0].offset = 0;
+			attributes[1].location = 1;
+			attributes[1].binding = 0;
+			attributes[1].format = VK_FORMAT_R32_SFLOAT;
+			attributes[1].offset = 12;
+			attributes[2].location = 2;
+			attributes[2].binding = 0;
+			attributes[2].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+			attributes[2].offset = 16;
+			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeroed vulkan structs are required
+			std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+			stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+			stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+			stages[0].module = shader;
+			stages[0].pName = "vertex_main";
+			stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+			stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+			stages[1].module = shader;
+			stages[1].pName = "fragment_main";
+			VkPipelineVertexInputStateCreateInfo vertex_input{};
+			vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+			vertex_input.vertexBindingDescriptionCount = 1;
+			vertex_input.pVertexBindingDescriptions = &binding;
+			vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size());
+			vertex_input.pVertexAttributeDescriptions = attributes.data();
+			VkPipelineInputAssemblyStateCreateInfo assembly{};
+			assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+			assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+			VkPipelineViewportStateCreateInfo viewport{};
+			viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+			viewport.viewportCount = 1;
+			viewport.scissorCount = 1;
+			VkPipelineRasterizationStateCreateInfo raster{};
+			raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+			raster.polygonMode = VK_POLYGON_MODE_FILL;
+			raster.cullMode = VK_CULL_MODE_NONE;
+			raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+			raster.lineWidth = 1.0F;
+			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeroed vulkan structs are required
+			VkPipelineMultisampleStateCreateInfo multisample{};
+			multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+			multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+			VkPipelineDepthStencilStateCreateInfo depth{};
+			depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+			depth.depthTestEnable = VK_TRUE;
+			depth.depthWriteEnable = VK_FALSE;
+			depth.depthCompareOp = VK_COMPARE_OP_LESS;
+			VkPipelineColorBlendAttachmentState color{};
+			color.blendEnable = VK_TRUE;
+			if (additive) {
+				color.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+				color.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+				color.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+				color.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+			} else {
+				color.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+				color.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+				color.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+				color.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+			}
+			color.colorBlendOp = VK_BLEND_OP_ADD;
+			color.alphaBlendOp = VK_BLEND_OP_ADD;
+			color.colorWriteMask = static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_R_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_G_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_B_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_A_BIT);
+			VkPipelineColorBlendStateCreateInfo blending{};
+			blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+			blending.attachmentCount = 1;
+			blending.pAttachments = &color;
+			const std::array dynamic{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+			VkPipelineDynamicStateCreateInfo dynamic_state{};
+			dynamic_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+			dynamic_state.dynamicStateCount = static_cast<std::uint32_t>(dynamic.size());
+			dynamic_state.pDynamicStates = dynamic.data();
+			VkPipelineRenderingCreateInfo rendering{};
+			rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+			rendering.colorAttachmentCount = 1;
+			const VkFormat color_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+			rendering.pColorAttachmentFormats = &color_format;
+			rendering.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+			VkGraphicsPipelineCreateInfo info{};
+			info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+			info.pNext = &rendering;
+			info.stageCount = 2;
+			info.pStages = stages.data();
+			info.pVertexInputState = &vertex_input;
+			info.pInputAssemblyState = &assembly;
+			info.pViewportState = &viewport;
+			info.pRasterizationState = &raster;
+			info.pMultisampleState = &multisample;
+			info.pDepthStencilState = &depth;
+			info.pColorBlendState = &blending;
+			info.pDynamicState = &dynamic_state;
+			info.layout = layout;
+			VkPipeline held = VK_NULL_HANDLE;
+			if (const VkResult result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &held);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("creating a particle pipeline", result));
+			}
+			return vkutil::device_handle<VkPipeline, vkDestroyPipeline>(device, held);
+		}
+
 		/// one view of exactly one mip level.
 		[[nodiscard]] Result<detail::UniqueHandle<VkImageView>> mip_view(VkDevice device, VkImage image,
 																		 VkFormat format, std::uint32_t level) {
@@ -1298,10 +1521,20 @@ namespace colby::engine {
 		detail::UniqueHandle<VkSampler> environment_sampler;
 		detail::UniqueHandle<VkSampler> split_sampler;
 		detail::UniqueHandle<VkSampler> lightmap_sampler;
+		detail::UniqueHandle<VkSampler> spark_sampler;
+		VmaBuffer spark_instances;
+		std::size_t spark_capacity = 0;
+		SparkCloud spark_cloud;
+		std::vector<std::optional<SparkPictureGroup>> spark_groups;
+		std::filesystem::path spark_shader_path;
+		detail::UniqueHandle<VkShaderModule> spark_shader;
+		std::array<detail::UniqueHandle<VkPipeline>, 2> spark_pipelines;
 		detail::UniqueHandle<VkDescriptorSetLayout> frame_layout;
 		detail::UniqueHandle<VkDescriptorSetLayout> material_layout;
 		detail::UniqueHandle<VkDescriptorSetLayout> joints_layout;
+		detail::UniqueHandle<VkDescriptorSetLayout> spark_picture_layout;
 		detail::UniqueHandle<VkPipelineLayout> pipeline_layout;
+		detail::UniqueHandle<VkPipelineLayout> spark_pipeline_layout;
 		detail::UniqueHandle<VkShaderModule> shader;
 		detail::UniqueHandle<VkPipeline> opaque_pipeline;
 		detail::UniqueHandle<VkPipeline> masked_pipeline;
@@ -1648,6 +1881,122 @@ namespace colby::engine {
 			return {};
 		}
 
+		/// builds the two particle pipelines on the first cloud, warning and drawing none when they do not build.
+		inline void spark_ensure_pipelines(SceneRenderer::Impl& impl) {
+			if (impl.spark_pipelines[0] && impl.spark_pipelines[1]) {
+				return;
+			}
+			const auto complaint = [](const core::Error& error) {
+				COLBY_WARN("no particles will be drawn", core::field("complaint", error.to_string()));
+			};
+			VkDevice device = impl.gpu->device();
+			if (!impl.spark_shader) {
+				auto loaded = shader::create_shader_module(device, impl.spark_shader_path);
+				if (!loaded) {
+					complaint(loaded.error());
+					return;
+				}
+				impl.spark_shader = vkutil::device_handle<VkShaderModule, vkDestroyShaderModule>(device, *loaded);
+			}
+			if (!impl.spark_pipeline_layout) {
+				const std::array layouts{impl.frame_layout.get(), impl.spark_picture_layout.get()};
+				VkPipelineLayoutCreateInfo info{};
+				info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+				info.setLayoutCount = static_cast<std::uint32_t>(layouts.size());
+				info.pSetLayouts = layouts.data();
+				VkPipelineLayout held = VK_NULL_HANDLE;
+				if (const VkResult result = vkCreatePipelineLayout(device, &info, nullptr, &held);
+					result != VK_SUCCESS) {
+					complaint(detail::vk_error("creating the particle pipeline layout", result));
+					return;
+				}
+				impl.spark_pipeline_layout =
+					vkutil::device_handle<VkPipelineLayout, vkDestroyPipelineLayout>(device, held);
+			}
+			auto additive = spark_pipeline(device, impl.spark_pipeline_layout.get(), impl.spark_shader.get(), true);
+			if (!additive) {
+				complaint(additive.error());
+				return;
+			}
+			auto alpha = spark_pipeline(device, impl.spark_pipeline_layout.get(), impl.spark_shader.get(), false);
+			if (!alpha) {
+				complaint(alpha.error());
+				return;
+			}
+			impl.spark_pipelines[0] = std::move(*additive);
+			impl.spark_pipelines[1] = std::move(*alpha);
+		}
+
+		/// makes one particle picture descriptor set, or remakes it when its texture upload moved.
+		[[nodiscard]] inline Result<> spark_bind_picture(SceneRenderer::Impl& impl, std::uint32_t slot) {
+			if (slot >= impl.textures.size() || !impl.textures[slot].view) {
+				return {};
+			}
+			if (impl.spark_groups.size() <= slot) {
+				impl.spark_groups.resize(static_cast<std::size_t>(slot) + 1U);
+			}
+			const std::uint32_t revision = impl.textures[slot].revision;
+			auto& group = impl.spark_groups[slot];
+			if (group && group->revision == revision) {
+				return {};
+			}
+			auto sets = vkutil::descriptor_sets(impl.gpu->device(), impl.descriptor_pool.get(),
+												{impl.spark_picture_layout.get()}, "allocating a particle picture set");
+			if (!sets) {
+				return std::unexpected(sets.error());
+			}
+			VkDescriptorSet set = (*sets)[0];
+			vkutil::write_image_descriptor(impl.gpu->device(), set, 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+										   impl.textures[slot].view.get(), VK_NULL_HANDLE);
+			vkutil::write_image_descriptor(impl.gpu->device(), set, 1, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
+										   impl.spark_sampler.get());
+			if (group && group->set != VK_NULL_HANDLE) {
+				VkDescriptorSet old = group->set;
+				vkFreeDescriptorSets(impl.gpu->device(), impl.descriptor_pool.get(), 1, &old);
+			}
+			group = SparkPictureGroup{.set = set, .revision = revision};
+			return {};
+		}
+
+		/// rust Sparks::upload: lay the cloud out, grow the buffer only upward, write it, and bind used pictures.
+		[[nodiscard]] inline Result<> spark_upload(SceneRenderer::Impl& impl, const SceneDescription& scene) {
+			spark_lay_out(scene, impl.textures.size(), impl.spark_cloud);
+			if (impl.spark_cloud.sorted.empty()) {
+				return {};
+			}
+
+			spark_ensure_pipelines(impl);
+			const std::size_t wanted = impl.spark_cloud.sorted.size();
+			if (wanted > impl.spark_capacity) {
+				const std::size_t capacity = std::bit_ceil(wanted);
+				auto buffer = vma_detail::buffer(impl.gpu->allocator(), nullptr, capacity * sizeof(SparkInstance),
+												 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "growing the particles buffer");
+				if (!buffer) {
+					return std::unexpected(buffer.error());
+				}
+				impl.spark_instances = std::move(*buffer);
+				impl.spark_capacity = capacity;
+			}
+			if (auto written = write_host_buffer(
+					impl.gpu->allocator(), impl.spark_instances, impl.spark_cloud.sorted.data(),
+					impl.spark_cloud.sorted.size() * sizeof(SparkInstance), "writing the particle instances");
+				!written) {
+				return std::unexpected(written.error());
+			}
+
+			std::vector<std::uint32_t> pictures;
+			pictures.reserve(impl.spark_cloud.runs.size());
+			for (const SparkRun& run : impl.spark_cloud.runs) {
+				pictures.push_back(run.texture);
+			}
+			for (const std::uint32_t picture : pictures) {
+				if (auto bound = spark_bind_picture(impl, picture); !bound) {
+					return std::unexpected(bound.error());
+				}
+			}
+			return {};
+		}
+
 	} // namespace
 
 	core::Result<std::unique_ptr<SceneRenderer>> SceneRenderer::create( // NOLINT(readability-function-size)
@@ -1804,6 +2153,18 @@ namespace colby::engine {
 							 device,
 							 {vkutil::binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_VERTEX_BIT)},
 							 "creating the joints descriptor layout"));
+		COLBY_SCENE_TAKE(impl->spark_sampler,
+						 make_sampler(device, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, false));
+		COLBY_SCENE_TAKE(impl->spark_instances,
+						 vma_detail::buffer(allocator, nullptr, SPARK_INITIAL_CAPACITY * sizeof(SparkInstance),
+											VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "creating the particles buffer"));
+		impl->spark_capacity = SPARK_INITIAL_CAPACITY;
+		impl->spark_shader_path = cover_shader_path.parent_path() / "sparks.spv";
+		COLBY_SCENE_TAKE(impl->spark_picture_layout,
+						 vkutil::descriptor_layout(device,
+												   {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
+													vkutil::binding(1, VK_DESCRIPTOR_TYPE_SAMPLER, fragment)},
+												   "creating the particle picture layout"));
 		auto shadow_maps =
 			shadow::Maps::create(gpu, impl->joints_layout.get(), impl->material_layout.get(), shadow_shader_path);
 		if (!shadow_maps) {
@@ -2156,14 +2517,14 @@ namespace colby::engine {
 		const std::array pool_sizes{
 			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 192},
 			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 256},
-			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 512},
+			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 1024},
 			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 64},
-			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 256},
+			VkDescriptorPoolSize{.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 512},
 		};
 		VkDescriptorPoolCreateInfo pool_info{};
 		pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 		pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-		pool_info.maxSets = 256;
+		pool_info.maxSets = 512;
 		pool_info.poolSizeCount = static_cast<std::uint32_t>(pool_sizes.size());
 		pool_info.pPoolSizes = pool_sizes.data();
 		VkDescriptorPool held_pool = VK_NULL_HANDLE;
@@ -2374,6 +2735,11 @@ namespace colby::engine {
 			}
 			uploaded->revision = entry->revision();
 			impl.textures[slot] = std::move(*uploaded);
+		}
+
+		// particles lay out after the picture table exactly as rust's sync_tables does.
+		if (auto uploaded_sparks = spark_upload(impl, scene); !uploaded_sparks) {
+			return std::unexpected(uploaded_sparks.error());
 		}
 
 		// material bind groups: rebuilt when the material or any picture it names moves.
@@ -4363,6 +4729,29 @@ namespace colby::engine {
 			vkCmdBindVertexBuffers(impl.command, 1, 1, &instance_buffer, &zero);
 		}
 		draw_batch_list(blended, -1, impl.cover_indirect, batches.size(), main_pipeline_of);
+		if (!impl.spark_cloud.runs.empty() && impl.spark_pipelines[0] && impl.spark_pipelines[1]) {
+			vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.spark_pipeline_layout.get(), 0,
+									1, &impl.frame_set, 0, nullptr);
+			const VkDeviceSize zero = 0;
+			VkBuffer spark_buffer = impl.spark_instances.get();
+			vkCmdBindVertexBuffers(impl.command, 0, 1, &spark_buffer, &zero);
+			int bound_spark_pipeline = -1;
+			for (const SparkRun& run : impl.spark_cloud.runs) {
+				if (run.texture >= impl.spark_groups.size() || !impl.spark_groups[run.texture]) {
+					continue;
+				}
+				const int pipeline_index = run.blend == core::abi::SparkBlend::Alpha ? 1 : 0;
+				if (bound_spark_pipeline != pipeline_index) {
+					vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+									  impl.spark_pipelines[pipeline_index].get());
+					bound_spark_pipeline = pipeline_index;
+				}
+				VkDescriptorSet picture_set = impl.spark_groups[run.texture]->set;
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.spark_pipeline_layout.get(),
+										1, 1, &picture_set, 0, nullptr);
+				vkCmdDraw(impl.command, 4, run.count, 0, run.first);
+			}
+		}
 		vkCmdEndRendering(impl.command);
 
 		if (hazing || focusing) {
@@ -4549,6 +4938,41 @@ namespace colby::engine {
 
 	StrewReadback SceneRenderer::strew_readback() const {
 		return impl_->strew_draw;
+	}
+
+	core::Result<SparkReadback> SceneRenderer::sparks_readback() const {
+		const Impl& impl = *impl_;
+		SparkReadback out{};
+		out.run_count = static_cast<std::uint32_t>(impl.spark_cloud.runs.size());
+		out.instance_count = static_cast<std::uint32_t>(impl.spark_cloud.sorted.size());
+		out.capacity = static_cast<std::uint32_t>(std::min<std::size_t>(impl.spark_capacity, UINT32_MAX));
+		out.pipelines = impl.spark_pipelines[0] && impl.spark_pipelines[1] ? 2U : 0U;
+		out.runs.reserve(impl.spark_cloud.runs.size());
+		for (const SparkRun& run : impl.spark_cloud.runs) {
+			out.runs.push_back(SparkRunReadback{
+				.blend = run.blend == core::abi::SparkBlend::Alpha ? 1U : 0U,
+				.texture = TextureId(run.texture),
+				.first = run.first,
+				.count = run.count,
+			});
+		}
+		if (out.instance_count == 0) {
+			return out;
+		}
+		auto words =
+			buffer_words(impl, impl.spark_instances, out.instance_count * 8U, "reading the particle instances");
+		if (!words) {
+			return std::unexpected(words.error());
+		}
+		out.instance_words.reserve(out.instance_count);
+		for (std::uint32_t index = 0; index < out.instance_count; ++index) {
+			std::array<std::uint32_t, 8> instance{};
+			for (std::uint32_t word = 0; word < 8U; ++word) {
+				instance[word] = (*words)[(index * 8U) + word];
+			}
+			out.instance_words.push_back(instance);
+		}
+		return out;
 	}
 
 	core::Result<std::vector<Mat4>> SceneRenderer::joints_readback() const {

@@ -65,6 +65,7 @@ namespace colby::runtime {
 		constexpr std::string_view DETAIL_DIFF_FLAG = "--detail-diff";
 		constexpr std::string_view COVER_DIFF_FLAG = "--cover-diff";
 		constexpr std::string_view STREW_DIFF_FLAG = "--strew-diff";
+		constexpr std::string_view SPARKS_DIFF_FLAG = "--sparks-diff";
 		constexpr std::string_view STEPS_FLAG = "--steps";
 
 		struct Options {
@@ -86,6 +87,7 @@ namespace colby::runtime {
 			bool detail_diff = false;
 			bool cover_diff = false;
 			bool strew_diff = false;
+			bool sparks_diff = false;
 			bool steps_mode = false;
 			std::uint32_t steps = 0;
 		};
@@ -190,6 +192,11 @@ namespace colby::runtime {
 
 				if (word == STREW_DIFF_FLAG) {
 					options.strew_diff = true;
+					continue;
+				}
+
+				if (word == SPARKS_DIFF_FLAG) {
+					options.sparks_diff = true;
 					continue;
 				}
 
@@ -402,6 +409,19 @@ namespace colby::runtime {
 			std::unique_ptr<engine::SceneCapture> capture;
 		};
 
+		[[nodiscard]] core::Result<std::unique_ptr<engine::SceneCapture>>
+		create_numeric_capture(engine::Gpu& gpu, std::uint32_t width, std::uint32_t height) {
+			const auto scene_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "scene.spv";
+			const auto shadow_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "shadow.spv";
+			const auto occlusion_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "occlusion.spv";
+			const auto reflection_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "reflection.spv";
+			const auto haze_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "haze.spv";
+			const auto focus_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "focus.spv";
+			const auto post_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "post.spv";
+			return engine::SceneCapture::create(gpu, scene_shader, shadow_shader, occlusion_shader, reflection_shader,
+												haze_shader, focus_shader, post_shader, width, height);
+		}
+
 		[[nodiscard]] core::Result<NumericCapture> open_numeric_capture(std::uint32_t width, std::uint32_t height) {
 			if (!SDL_Init(SDL_INIT_VIDEO)) {
 				return std::unexpected(sdl_error("initializing SDL video"));
@@ -413,16 +433,7 @@ namespace colby::runtime {
 			}
 			NumericCapture opened;
 			opened.gpu = std::move(*gpu_result);
-			const auto scene_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "scene.spv";
-			const auto shadow_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "shadow.spv";
-			const auto occlusion_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "occlusion.spv";
-			const auto reflection_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "reflection.spv";
-			const auto haze_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "haze.spv";
-			const auto focus_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "focus.spv";
-			const auto post_shader = std::filesystem::path(COLBY_SHADER_DIRECTORY) / "post.spv";
-			auto capture_result =
-				engine::SceneCapture::create(*opened.gpu, scene_shader, shadow_shader, occlusion_shader,
-											 reflection_shader, haze_shader, focus_shader, post_shader, width, height);
+			auto capture_result = create_numeric_capture(*opened.gpu, width, height);
 			if (!capture_result) {
 				SDL_Quit();
 				return std::unexpected(capture_result.error());
@@ -1739,6 +1750,76 @@ namespace colby::runtime {
 			return {};
 		}
 
+		inline void append_spark_numeric(std::string& numeric, std::string_view label,
+										 const engine::SparkReadback& sparks) {
+			numeric += std::format("{} runs {} instances {} capacity {} pipelines {}\n", label, sparks.run_count,
+								   sparks.instance_count, sparks.capacity, sparks.pipelines);
+			for (std::size_t index = 0; index < sparks.runs.size(); ++index) {
+				const engine::SparkRunReadback& run = sparks.runs[index];
+				numeric += std::format("{}_run {} blend {} texture {} first {} count {}\n", label, index, run.blend,
+									   run.texture.index(), run.first, run.count);
+			}
+			for (std::size_t index = 0; index < sparks.instance_words.size(); ++index) {
+				const auto& words = sparks.instance_words[index];
+				numeric +=
+					std::format("{}_instance {} position {:x} {:x} {:x} size {:x} color {:x} {:x} {:x} {:x}\n", label,
+								index, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
+			}
+		}
+
+		[[nodiscard]] core::Result<> sparks_diff() {
+			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!opened) {
+				return std::unexpected(opened.error());
+			}
+			COLBY_DEFER(SDL_Quit());
+			const engine::SceneDescription scene = engine::sparks_scene_description(false);
+			auto actual = opened->capture->render(scene);
+			if (!actual) {
+				return std::unexpected(actual.error());
+			}
+			auto sparks = opened->capture->sparks_readback();
+			if (!sparks) {
+				return std::unexpected(sparks.error());
+			}
+			std::string numeric = "scene_sparks_numeric version 1\nsize 1280 720\n";
+			append_spark_numeric(numeric, "main", *sparks);
+
+			auto empty_capture = create_numeric_capture(*opened->gpu, WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!empty_capture) {
+				return std::unexpected(empty_capture.error());
+			}
+			const engine::SceneDescription empty_scene = engine::sparks_scene_description(true);
+			auto empty_picture = (*empty_capture)->render(empty_scene);
+			if (!empty_picture) {
+				return std::unexpected(empty_picture.error());
+			}
+			auto empty_sparks = (*empty_capture)->sparks_readback();
+			if (!empty_sparks) {
+				return std::unexpected(empty_sparks.error());
+			}
+			append_spark_numeric(numeric, "empty", *empty_sparks);
+
+			if (const auto checked = exact_numeric_text(std::filesystem::path("tests") / "golden" / "scene_sparks.txt",
+														numeric, "sparks");
+				!checked) {
+				return std::unexpected(checked.error());
+			}
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_sparks.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			if (const auto diffed = finish_picture_diff(*expected, *actual, "scene_sparks_actual.png",
+														"scene_sparks_diff.png", "sparks");
+				!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			return {};
+		}
+
 		[[nodiscard]] core::Result<> strew_diff() {
 			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
 			if (!opened) {
@@ -1863,6 +1944,9 @@ namespace colby::runtime {
 		}
 		if (options.strew_diff) {
 			return strew_diff();
+		}
+		if (options.sparks_diff) {
+			return sparks_diff();
 		}
 
 		if (options.steps_mode) {

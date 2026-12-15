@@ -45,6 +45,10 @@ namespace colby::engine {
 		core::abi::Light light = core::abi::Light::NONE;
 		/// what it paints onto the surfaces inside its box.
 		core::abi::Decal decal = core::abi::Decal::NONE;
+		/// whether it carries an emitter record, even one whose kind is none.
+		bool has_emitter = false;
+		/// what it throws, when it throws particles.
+		core::abi::Emitter emitter = core::abi::Emitter::NONE;
 		/// whether decals landing on it are painted into its surface.
 		bool takes_decals = true;
 		/// whether its drawing record says it covers what is behind it.
@@ -74,6 +78,8 @@ namespace colby::engine {
 		std::vector<SceneEntity> entities;
 		/// what the strewing entities laid, keyed exactly as the core table is.
 		core::abi::Strewn strewn;
+		/// every live particle, in the exact core pool order.
+		core::abi::Sparks sparks;
 		/// the `r.strew` switch: off lays nothing away, but draws no copies.
 		bool strew_enabled = true;
 		core::abi::Camera camera;
@@ -190,6 +196,34 @@ namespace colby::engine {
 		std::vector<StrewBufferReadback> buffers;
 	};
 
+	/// one contiguous particle drawing, test-only.
+	struct SparkRunReadback {
+		/// which blending the drawing uses, in the core row numbering.
+		std::uint32_t blend = 0;
+		/// which texture slot the drawing samples.
+		core::abi::TextureId texture;
+		/// the first shader instance of the drawing.
+		std::uint32_t first = 0;
+		/// how many shader instances the drawing covers.
+		std::uint32_t count = 0;
+	};
+
+	/// the exact particle upload and draw list of one frame, test-only.
+	struct SparkReadback {
+		/// how many drawings were issued.
+		std::uint32_t run_count = 0;
+		/// how many shader instances were uploaded.
+		std::uint32_t instance_count = 0;
+		/// how many shader instances the never-shrinking buffer holds.
+		std::uint32_t capacity = 0;
+		/// how many particle pipelines are built.
+		std::uint32_t pipelines = 0;
+		/// every issued drawing, in issue order.
+		std::vector<SparkRunReadback> runs;
+		/// every uploaded shader instance as eight exact little-endian words.
+		std::vector<std::array<std::uint32_t, 8>> instance_words;
+	};
+
 	/// the integer outputs of the gpu cover pass, read back after the synchronous frame.
 	struct CoverReadback {
 		bool ran = false;
@@ -256,6 +290,9 @@ namespace colby::engine {
 
 		/// the integer strewing state of the last frame, for verification harnesses only.
 		[[nodiscard]] StrewReadback strew_readback() const;
+
+		/// the exact particle upload and draw list of the last frame, for verification harnesses only.
+		[[nodiscard]] core::Result<SparkReadback> sparks_readback() const;
 
 		struct Impl;
 

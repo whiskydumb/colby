@@ -55,6 +55,9 @@ namespace colby::engine {
 	/// noisy ground carrying two real strewings and one alpha-blended refusal.
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription strew_scene_description();
 
+	/// one empty particle control and one mixed visible, hidden and textured particle scene.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription sparks_scene_description(bool empty = false);
+
 	/// a synchronous one-frame renderer of the whole hdr pipeline.
 	class COLBY_ENGINE_API SceneCapture {
 	public:
@@ -107,6 +110,9 @@ namespace colby::engine {
 
 		/// the integer strewing state of the last frame, for verification harnesses only.
 		[[nodiscard]] StrewReadback strew_readback() const;
+
+		/// the exact particle upload and draw list of the last frame, for verification harnesses only.
+		[[nodiscard]] core::Result<SparkReadback> sparks_readback() const;
 
 		struct Impl;
 

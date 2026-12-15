@@ -2311,6 +2311,23 @@ impl Scene {
 	#[must_use]
 	pub fn strew_buffer_values(&self) -> Vec<u32> { self.strew.held_values() }
 
+	/// The particle runs of the last frame, flattened for the golden scene
+	/// harness: blend row, texture slot, first instance and count.
+	#[must_use]
+	pub fn spark_run_values(&self) -> Vec<u32> { self.sparks.run_values() }
+
+	/// The sorted particle instances of the last frame as exact f32 bits.
+	#[must_use]
+	pub fn spark_instance_words(&self) -> Vec<u32> { self.sparks.instance_words() }
+
+	/// How many particle instances the never-shrinking buffer holds.
+	#[must_use]
+	pub fn spark_capacity(&self) -> u64 { self.sparks.capacity() }
+
+	/// Whether both particle pipelines are built.
+	#[must_use]
+	pub fn spark_pipelines_built(&self) -> bool { self.sparks.built() }
+
 	/// Whether the particle pipelines have been built.
 	///
 	/// The one table here built lazily, and the one whose failure to build is

@@ -780,6 +780,80 @@ namespace colby::engine {
 		return scene;
 	}
 
+	SceneDescription sparks_scene_description(bool empty) {
+		SceneDescription scene = golden_scene_description();
+		const core::abi::TextureId checker = scene.textures.find("checker");
+		const auto add_emitter = [&scene](const core::abi::Emitter& emitter, core::abi::EntityId parent = {},
+										  bool hidden = false) {
+			const auto index = static_cast<std::uint32_t>(scene.entities.size());
+			SceneEntity entity{};
+			entity.id = core::abi::EntityId::at(index, 1);
+			entity.parent = parent;
+			entity.hidden = hidden;
+			entity.has_emitter = true;
+			entity.emitter = emitter;
+			scene.entities.push_back(entity);
+			return entity.id;
+		};
+
+		core::abi::Emitter additive = core::abi::Emitter::point(10.0F, 1.0F);
+		additive.blend = core::abi::SparkBlend::Additive;
+		additive.texture = checker;
+		additive.size = 0.25F;
+		additive.size_end = 0.65F;
+		additive.color = Vec3(1.0F, 0.15F, 0.05F);
+		additive.color_end = Vec3(0.05F, 0.35F, 1.0F);
+		additive.opacity = 0.8F;
+		const core::abi::EntityId warm = add_emitter(additive);
+
+		core::abi::Emitter alpha = core::abi::Emitter::cone(10.0F, 1.0F, 0.3F);
+		alpha.blend = core::abi::SparkBlend::Alpha;
+		alpha.texture = core::abi::TextureId::NONE;
+		alpha.size = 0.5F;
+		alpha.size_end = 0.1F;
+		alpha.color = Vec3(1.0F, 0.85F, 0.15F);
+		alpha.color_end = Vec3(0.1F, 0.9F, 1.0F);
+		alpha.opacity = 1.2F;
+		const core::abi::EntityId cool = add_emitter(alpha);
+
+		core::abi::Emitter hidden_emitter = core::abi::Emitter::point(10.0F, 1.0F);
+		hidden_emitter.size = 0.7F;
+		hidden_emitter.size_end = 0.7F;
+		const core::abi::EntityId parent = add_emitter(core::abi::Emitter::NONE, core::abi::EntityId::NONE, true);
+		const core::abi::EntityId hidden = add_emitter(hidden_emitter, parent, false);
+
+		core::abi::Emitter stopped = core::abi::Emitter::NONE;
+		stopped.kind = core::abi::EmitterKind::None;
+		stopped.blend = core::abi::SparkBlend::Additive;
+		stopped.texture = core::abi::TextureId(900);
+		stopped.size = -0.2F;
+		stopped.size_end = 0.4F;
+		stopped.color = Vec3(0.2F, 1.0F, 0.35F);
+		stopped.color_end = Vec3(1.0F, 0.25F, 0.8F);
+		stopped.opacity = 0.6F;
+		const core::abi::EntityId off = add_emitter(stopped);
+
+		if (!empty) {
+			const auto push = [&scene](core::abi::EntityId owner, const Vec3& position, float age, float life) {
+				core::abi::Spark spark;
+				spark.position = position;
+				spark.age = age;
+				spark.life = life;
+				spark.owner = owner;
+				static_cast<void>(scene.sparks.push(spark));
+			};
+			push(cool, Vec3(-0.35F, 1.00F, 0.40F), 0.05F, 1.0F);
+			push(warm, Vec3(-0.80F, 1.10F, 0.20F), 0.25F, 1.0F);
+			push(hidden, Vec3(0.00F, 2.00F, 0.00F), 0.50F, 1.0F);
+			push(cool, Vec3(0.15F, 1.00F, 0.40F), 0.50F, 1.0F);
+			push(warm, Vec3(0.75F, 1.15F, 0.10F), 0.80F, 1.0F);
+			push(off, Vec3(-0.10F, 1.40F, -0.20F), 0.0F, 1.0F);
+			push(off, Vec3(0.45F, 1.35F, -0.30F), 0.5F, 1.0F);
+			push(cool, Vec3(0.0F, -0.70F, 0.50F), 0.25F, 1.0F);
+		}
+		return scene;
+	}
+
 	struct SceneCapture::Impl {
 		Gpu* gpu = nullptr;
 		std::uint32_t width = 0;
@@ -894,6 +968,10 @@ namespace colby::engine {
 
 	StrewReadback SceneCapture::strew_readback() const {
 		return impl_->scene->strew_readback();
+	}
+
+	core::Result<SparkReadback> SceneCapture::sparks_readback() const {
+		return impl_->scene->sparks_readback();
 	}
 
 	core::Result<CapturedImage> SceneCapture::render(const SceneDescription& scene, const PostSettings& settings,

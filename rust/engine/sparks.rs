@@ -320,6 +320,38 @@ impl Sparks {
 	/// How many particles this frame drew, for a report.
 	pub(crate) fn drawn(&self) -> usize { self.cloud.sorted.len() }
 
+	/// The runs of this frame's cloud, flattened for the golden harness:
+	/// blend row, texture slot, first instance and count.
+	#[must_use]
+	pub(crate) fn run_values(&self) -> Vec<u32> {
+		let mut out = vec![u32::try_from(self.cloud.runs.len()).unwrap_or(u32::MAX)];
+		for run in &self.cloud.runs {
+			out.extend([
+				u32::try_from(run.blend.row()).unwrap_or(u32::MAX),
+				u32::try_from(run.texture).unwrap_or(u32::MAX),
+				run.first,
+				run.count,
+			]);
+		}
+		out
+	}
+
+	/// Every sorted instance as the exact bits of its eight f32 words.
+	#[must_use]
+	pub(crate) fn instance_words(&self) -> Vec<u32> {
+		let mut out = Vec::with_capacity(self.cloud.sorted.len() * 8);
+		for instance in &self.cloud.sorted {
+			out.extend(instance.position.map(f32::to_bits));
+			out.push(instance.size.to_bits());
+			out.extend(instance.color.map(f32::to_bits));
+		}
+		out
+	}
+
+	/// How many instances the never-shrinking buffer holds.
+	#[must_use]
+	pub(crate) fn capacity(&self) -> u64 { self.capacity }
+
 	/// Whether the two pipelines are there.
 	///
 	/// `false` before the first cloud this device has seen, and `false` again
@@ -330,10 +362,9 @@ impl Sparks {
 	/// `crate::headless`, which is the only thing that asks, and which without
 	/// this would pass over a `sparks.wgsl` that does not compile at all.
 	///
-	/// **Under `cfg(test)`, because that is the whole truth about it**: a
-	/// running window has no use for the answer, and the alternative was one
-	/// more line of shipped surface that only a test reads.
-	#[cfg(test)]
+	/// The golden harness asks too: lazy construction is part of the port's
+	/// allocation behavior, and a warning-only pipeline failure otherwise looks
+	/// exactly like a cloud that drew nothing.
 	pub(crate) const fn built(&self) -> bool { self.pipelines.is_some() }
 }
 

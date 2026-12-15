@@ -63,6 +63,7 @@ add_slang_shader(colby_engine shaders/reflection.slang)
 add_slang_shader(colby_engine shaders/haze.slang)
 add_slang_shader(colby_engine shaders/focus.slang)
 add_slang_shader(colby_engine shaders/cover.slang)
+add_slang_shader(colby_engine shaders/sparks.slang)
 add_slang_shader(colby_engine shaders/shadow.slang)
 
 add_subdirectory(tests)
