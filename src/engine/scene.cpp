@@ -37,6 +37,7 @@ namespace colby::engine {
 		using core::abi::MeshData;
 		using core::abi::MeshId;
 		using core::abi::PaintVertex;
+		using core::abi::PoseId;
 		using core::abi::Texel;
 		using core::abi::TextureData;
 		using core::abi::TextureId;
@@ -50,6 +51,9 @@ namespace colby::engine {
 		constexpr std::uint32_t FINISH_OCCLUSION_UV2 = 2;
 		constexpr std::uint32_t FINISH_GLOW_UV2 = 4;
 		constexpr float CULL_SLACK = 1.0e-4F;
+		constexpr std::array<std::uint32_t, 4> NO_JOINTS{0, 0, 0, 0};
+		constexpr std::size_t JOINT_MATRICES = core::abi::MAX_POSES * core::abi::MAX_BONES;
+		constexpr std::size_t JOINT_BYTES = JOINT_MATRICES * 64U;
 
 // exact vulkan/abi layouts and one result-moving helper are deliberately
 // written in the shape the api and the shader use.
@@ -181,16 +185,26 @@ namespace colby::engine {
 			float error = 0.0F;
 		};
 
+		struct BoneBox {
+			Vec3 center{0.0F};
+			Vec3 half{0.0F};
+		};
+
 		struct GpuMesh {
 			VmaBuffer vertices;
 			VmaBuffer indices;
 			VmaBuffer paint;
+			VmaBuffer skin;
 			std::uint32_t vertex_count = 0;
 			std::uint32_t index_count = 0;
 			std::uint32_t revision = UINT32_MAX;
 			std::vector<LevelRun> levels;
 			Vec3 bounds_center{0.0F};
 			Vec3 bounds_half{0.0F};
+			std::vector<std::optional<BoneBox>> bones;
+			[[nodiscard]] bool skinned() const {
+				return skin.get() != VK_NULL_HANDLE;
+			}
 		};
 
 		struct BoundTexture {
@@ -363,17 +377,156 @@ namespace colby::engine {
 			return out;
 		}
 
-		[[nodiscard]] Placed placed_of(const GpuMesh& mesh, const Mat4& matrix) {
+		[[nodiscard]] Placed placed_of(const Vec3& center, const Vec3& half, const Mat4& matrix) {
 			Placed out;
-			out.center = core::detail::glam_mat4_transform_point3(matrix, mesh.bounds_center);
-			out.edges[0] = Vec3(matrix[0]) * mesh.bounds_half.x;
-			out.edges[1] = Vec3(matrix[1]) * mesh.bounds_half.y;
-			out.edges[2] = Vec3(matrix[2]) * mesh.bounds_half.z;
+			out.center = core::detail::glam_mat4_transform_point3(matrix, center);
+			out.edges[0] = Vec3(matrix[0]) * half.x;
+			out.edges[1] = Vec3(matrix[1]) * half.y;
+			out.edges[2] = Vec3(matrix[2]) * half.z;
 			const float lengths = (core::detail::glam_length(out.edges[0]) + core::detail::glam_length(out.edges[1])) +
 								  core::detail::glam_length(out.edges[2]);
 			out.round = lengths * std::fma(4.0F, FLT_EPSILON, 1.0F);
 			return out;
 		}
+
+		/// rust cull::bones: every vertex a bone moves at all, boxed separately.
+		[[nodiscard]] std::vector<std::optional<BoneBox>> bone_boxes(const MeshData& data) {
+			std::vector<std::optional<std::pair<Vec3, Vec3>>> corners;
+			const std::size_t count = std::min(data.vertices.size(), data.skin.size());
+			for (std::size_t vertex = 0; vertex < count; ++vertex) {
+				const Vec3 at(data.vertices[vertex].position[0], data.vertices[vertex].position[1],
+							  data.vertices[vertex].position[2]);
+				for (std::size_t lane = 0; lane < core::abi::BONES_PER_VERTEX; ++lane) {
+					if (data.skin[vertex].weights[lane] == 0) {
+						continue;
+					}
+					const std::size_t bone = std::min<std::size_t>(data.skin[vertex].bones[lane], core::abi::MAX_BONES);
+					if (corners.size() <= bone) {
+						corners.resize(bone + 1);
+					}
+					auto& slot = corners[bone];
+					if (!slot) {
+						slot = std::pair(at, at);
+					} else {
+						slot->first = core::detail::glam_min(slot->first, at);
+						slot->second = core::detail::glam_max(slot->second, at);
+					}
+				}
+			}
+			std::vector<std::optional<BoneBox>> out(corners.size());
+			for (std::size_t bone = 0; bone < corners.size(); ++bone) {
+				const auto& held = corners[bone];
+				if (!held) {
+					continue;
+				}
+				const auto& corner = *held;
+				out[bone] = BoneBox{
+					.center = (corner.first + corner.second) * 0.5F,
+					.half = (corner.second - corner.first) * 0.5F,
+				};
+			}
+			return out;
+		}
+
+		/// rust Bounds::around: the upright box around one carried bone box.
+		[[nodiscard]] BoneBox around(const BoneBox& box, const Mat4& matrix) {
+			BoneBox out;
+			out.center = core::detail::glam_mat4_transform_point3(matrix, box.center);
+			const Vec3 x = core::detail::glam_abs(Vec3(matrix[0])) * box.half.x;
+			const Vec3 y = core::detail::glam_abs(Vec3(matrix[1])) * box.half.y;
+			const Vec3 z = core::detail::glam_abs(Vec3(matrix[2])) * box.half.z;
+			out.half = (x + y) + z;
+			return out;
+		}
+
+		/// rust cull::posed: one upright model-space box around the posed mesh.
+		[[nodiscard]] std::optional<BoneBox> posed_bounds(const std::vector<std::optional<BoneBox>>& boxes,
+														  std::span<const Mat4> joints) {
+			if (joints.empty()) {
+				return std::nullopt;
+			}
+			const std::size_t last = joints.size() - 1;
+			std::optional<std::pair<Vec3, Vec3>> corners;
+			for (std::size_t bone = 0; bone < boxes.size(); ++bone) {
+				const auto& held = boxes[bone];
+				if (!held) {
+					continue;
+				}
+				const BoneBox moved = around(*held, joints[std::min(bone, last)]);
+				const Vec3 low = moved.center - moved.half;
+				const Vec3 high = moved.center + moved.half;
+				if (!corners) {
+					corners = std::pair(low, high);
+				} else {
+					corners->first = core::detail::glam_min(corners->first, low);
+					corners->second = core::detail::glam_max(corners->second, high);
+				}
+			}
+			if (!corners) {
+				return std::nullopt;
+			}
+			return BoneBox{
+				.center = (corners->first + corners->second) * 0.5F,
+				.half = (corners->second - corners->first) * 0.5F,
+			};
+		}
+
+		/// rust skin.rs's cpu half: gather each pose once, address runs by slot.
+		class JointsFrame {
+		public:
+			void begin(std::size_t slots) {
+				gathered_.clear();
+				runs_.assign(slots, NO_JOINTS);
+			}
+
+			[[nodiscard]] std::array<std::uint32_t, 4>
+			take(const core::abi::Poses* poses, const core::abi::Skeletons* skeletons, PoseId id, float interpolation) {
+				if (poses == nullptr || skeletons == nullptr || id.slot() >= runs_.size() || !poses->alive(id)) {
+					return NO_JOINTS;
+				}
+				std::array<std::uint32_t, 4> held = runs_[id.slot()];
+				if (held != NO_JOINTS) {
+					return held;
+				}
+				if (gathered_.size() > UINT32_MAX) {
+					return NO_JOINTS;
+				}
+				const auto at = static_cast<std::uint32_t>(gathered_.size());
+				const core::abi::Pose* pose = poses->get(id);
+				if (pose == nullptr) {
+					return NO_JOINTS;
+				}
+				const std::size_t bones =
+					poses->skinning(id, skeletons->bones(pose->skeleton), interpolation, gathered_);
+				if (gathered_.size() > JOINT_MATRICES) {
+					gathered_.resize(JOINT_MATRICES);
+					return NO_JOINTS;
+				}
+				if (bones == 0 || bones > UINT32_MAX) {
+					return NO_JOINTS;
+				}
+				held = {at, static_cast<std::uint32_t>(bones), 0, 0};
+				runs_[id.slot()] = held;
+				return held;
+			}
+
+			[[nodiscard]] std::span<const Mat4> run(const std::array<std::uint32_t, 4>& run) const {
+				const std::size_t at = run[0];
+				const std::size_t bones = run[1];
+				if (bones == 0 || at >= gathered_.size() || at + bones > gathered_.size()) {
+					return {};
+				}
+				return {gathered_.data() + at, bones};
+			}
+
+			[[nodiscard]] const std::vector<Mat4>& gathered() const {
+				return gathered_;
+			}
+
+		private:
+			std::vector<Mat4> gathered_;
+			std::vector<std::array<std::uint32_t, 4>> runs_;
+		};
 
 		[[nodiscard]] Vec3 normal_scale(const Vec3& scale) {
 			const Vec3 squared = scale * scale;
@@ -558,28 +711,37 @@ namespace colby::engine {
 			return vkutil::device_handle<VkSampler, vkDestroySampler>(device, held);
 		}
 
-		/// the two static mesh pipelines of this slice.
+		/// one static or skinned mesh pipeline of this slice.
 		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>>
 		mesh_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule shader, const char* fragment,
-					  VkFormat format, VkFormat depth_format, std::uint32_t color_count = 1) {
-			const auto& vertex_layout = vkutil::static_mesh_vertex_input();
+					  VkFormat format, VkFormat depth_format, std::uint32_t color_count = 1, bool skinned = false) {
+			const auto& static_layout = vkutil::static_mesh_vertex_input();
+			const auto& skinned_layout = vkutil::skinned_mesh_vertex_input();
+			const VkVertexInputBindingDescription* bindings =
+				skinned ? skinned_layout.bindings.data() : static_layout.bindings.data();
+			const auto binding_count =
+				static_cast<std::uint32_t>(skinned ? skinned_layout.bindings.size() : static_layout.bindings.size());
+			const VkVertexInputAttributeDescription* attributes =
+				skinned ? skinned_layout.attributes.data() : static_layout.attributes.data();
+			const auto attribute_count = static_cast<std::uint32_t>(skinned ? skinned_layout.attributes.size() :
+																			  static_layout.attributes.size());
 			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization)
 			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeroed vulkan structs are required
 			std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
 			stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 			stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
 			stages[0].module = shader;
-			stages[0].pName = "vertex_main";
+			stages[0].pName = skinned ? "vertex_skinned" : "vertex_main";
 			stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 			stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 			stages[1].module = shader;
 			stages[1].pName = fragment;
 			VkPipelineVertexInputStateCreateInfo vertex_input{};
 			vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-			vertex_input.vertexBindingDescriptionCount = static_cast<std::uint32_t>(vertex_layout.bindings.size());
-			vertex_input.pVertexBindingDescriptions = vertex_layout.bindings.data();
-			vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(vertex_layout.attributes.size());
-			vertex_input.pVertexAttributeDescriptions = vertex_layout.attributes.data();
+			vertex_input.vertexBindingDescriptionCount = binding_count;
+			vertex_input.pVertexBindingDescriptions = bindings;
+			vertex_input.vertexAttributeDescriptionCount = attribute_count;
+			vertex_input.pVertexAttributeDescriptions = attributes;
 			VkPipelineInputAssemblyStateCreateInfo assembly{};
 			assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
 			assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -743,6 +905,7 @@ namespace colby::engine {
 		std::size_t plain_vertices = 0;
 		VmaBuffer places_buffer;
 		VmaBuffer joints_buffer;
+		std::size_t joint_count = 0;
 		UploadedTexture decal_atlas;
 		UploadedTexture environment;
 		UploadedTexture split;
@@ -763,8 +926,12 @@ namespace colby::engine {
 		detail::UniqueHandle<VkShaderModule> shader;
 		detail::UniqueHandle<VkPipeline> opaque_pipeline;
 		detail::UniqueHandle<VkPipeline> masked_pipeline;
+		detail::UniqueHandle<VkPipeline> skinned_opaque_pipeline;
+		detail::UniqueHandle<VkPipeline> skinned_masked_pipeline;
 		detail::UniqueHandle<VkPipeline> prepass_opaque_pipeline;
 		detail::UniqueHandle<VkPipeline> prepass_masked_pipeline;
+		detail::UniqueHandle<VkPipeline> prepass_skinned_opaque_pipeline;
+		detail::UniqueHandle<VkPipeline> prepass_skinned_masked_pipeline;
 		VmaImage prepass_depth;
 		detail::UniqueHandle<VkImageView> prepass_depth_view;
 		VmaImage prepass_surfaces;
@@ -1108,10 +1275,9 @@ namespace colby::engine {
 		COLBY_SCENE_TAKE(impl->places_buffer, vma_detail::buffer(allocator, zero_place.data(), zero_place.size(),
 																 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 																 "creating the lightmap places stand-in"));
-		const std::array<std::uint8_t, 64> zero_joint{};
 		COLBY_SCENE_TAKE(impl->joints_buffer,
-						 vma_detail::buffer(allocator, zero_joint.data(), zero_joint.size(),
-											VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "creating the joints stand-in"));
+						 vma_detail::buffer(allocator, nullptr, JOINT_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+											"creating the joints buffer"));
 
 		const std::vector<std::uint8_t> zeros8(8, 0);
 		const std::vector<std::uint8_t> zeros4(4, 0);
@@ -1212,12 +1378,24 @@ namespace colby::engine {
 		COLBY_SCENE_TAKE(impl->masked_pipeline,
 						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_masked",
 									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT));
+		COLBY_SCENE_TAKE(impl->skinned_opaque_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_main",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 1, true));
+		COLBY_SCENE_TAKE(impl->skinned_masked_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_masked",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 1, true));
 		COLBY_SCENE_TAKE(impl->prepass_opaque_pipeline,
 						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_prepass",
 									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 2));
 		COLBY_SCENE_TAKE(impl->prepass_masked_pipeline,
 						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_prepass_masked",
 									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 2));
+		COLBY_SCENE_TAKE(impl->prepass_skinned_opaque_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_prepass",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 2, true));
+		COLBY_SCENE_TAKE(impl->prepass_skinned_masked_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_prepass_masked",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 2, true));
 
 		COLBY_SCENE_TAKE(impl->occlusion_numbers_layout,
 						 vkutil::descriptor_layout(
@@ -1490,7 +1668,7 @@ namespace colby::engine {
 		vkutil::write_image_descriptor(device, impl->frame_set, 13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
 									   impl->probes.view.get(), VK_NULL_HANDLE);
 		vkutil::write_buffer_descriptor(device, impl->joints_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-										impl->joints_buffer.get(), 64);
+										impl->joints_buffer.get(), JOINT_BYTES);
 		vkutil::write_buffer_descriptor(device, impl->occlusion_numbers_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 										impl->occlusion_tuning.get(), 80);
 		vkutil::write_buffer_descriptor(device, impl->reflection_numbers_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -1542,6 +1720,12 @@ namespace colby::engine {
 			COLBY_SCENE_TAKE(uploaded.indices,
 							 data_buffer(allocator, indices.data(), indices.size() * sizeof(indices[0]),
 										 VK_BUFFER_USAGE_INDEX_BUFFER_BIT, "creating a mesh index buffer"));
+			if (data.is_skinned()) {
+				COLBY_SCENE_TAKE(uploaded.skin,
+								 data_buffer(allocator, data.skin.data(), data.skin.size() * sizeof(data.skin[0]),
+											 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "creating a mesh skin buffer"));
+				uploaded.bones = bone_boxes(data);
+			}
 			if (!data.paint.empty()) {
 				COLBY_SCENE_TAKE(uploaded.paint,
 								 data_buffer(allocator, data.paint.data(), data.paint.size() * sizeof(data.paint[0]),
@@ -1945,6 +2129,16 @@ namespace colby::engine {
 		std::memcpy(mapped, &globals, sizeof(globals));
 		vmaUnmapMemory(allocator, impl.globals_buffer.allocation());
 
+		// gather every pose once before either list asks for it.
+		const core::abi::Poses* poses = scene.poses;
+		const core::abi::Skeletons* skeletons = scene.skeletons;
+		if (poses == nullptr && scene.pose_tables) {
+			poses = &scene.pose_storage;
+			skeletons = &scene.skeleton_storage;
+		}
+		JointsFrame joints;
+		joints.begin(poses == nullptr ? 0 : poses->slots());
+
 		// cull, flatten and batch in the sorted-key order of the rust scene.
 		std::vector<Placement> staged;
 		std::vector<Ordered> order;
@@ -1969,7 +2163,13 @@ namespace colby::engine {
 				continue;
 			}
 			const Mat4 model = entity.transform.matrix();
-			const Placed placed = placed_of(mesh, model);
+			const auto joint_run = joints.take(poses, skeletons, entity.renderable.pose, scene.pose_interpolation);
+			Placed placed = placed_of(mesh.bounds_center, mesh.bounds_half, model);
+			if (mesh.skinned() && joint_run[1] != 0) {
+				if (const auto posed = posed_bounds(mesh.bones, joints.run(joint_run))) {
+					placed = placed_of(posed->center, posed->half, model);
+				}
+			}
 			if (!frustum_holds(view, placed)) {
 				continue;
 			}
@@ -1992,6 +2192,8 @@ namespace colby::engine {
 			placement.normal_scale[0] = normal.x;
 			placement.normal_scale[1] = normal.y;
 			placement.normal_scale[2] = normal.z;
+			placement.skin[0] = joint_run[0];
+			placement.skin[1] = joint_run[1];
 			placement.skin[2] = entity.takes_decals ? 0U : 1U;
 			staged.push_back(placement);
 			order.push_back(Ordered{
@@ -2040,6 +2242,7 @@ namespace colby::engine {
 				continue;
 			}
 			const Mat4 model = entity.transform.matrix();
+			const auto joint_run = joints.take(poses, skeletons, entity.renderable.pose, scene.pose_interpolation);
 			const Vec3 normal = normal_scale(entity.transform.scale);
 			const Vec3 tint = entity.renderable.color * surface.base_color;
 			Placement placement;
@@ -2056,6 +2259,8 @@ namespace colby::engine {
 			placement.normal_scale[0] = normal.x;
 			placement.normal_scale[1] = normal.y;
 			placement.normal_scale[2] = normal.z;
+			placement.skin[0] = joint_run[0];
+			placement.skin[1] = joint_run[1];
 			placement.skin[2] = entity.takes_decals ? 0U : 1U;
 			const auto at = static_cast<std::uint32_t>(shadow_staged.size());
 			shadow_staged.push_back(placement);
@@ -2141,6 +2346,25 @@ namespace colby::engine {
 				return std::unexpected(created.error());
 			}
 			shadow_instances = std::move(*created);
+		}
+
+		impl.joint_count = joints.gathered().size();
+		if (!joints.gathered().empty()) {
+			void* joint_mapped = nullptr;
+			if (const VkResult result = vmaMapMemory(allocator, impl.joints_buffer.allocation(), &joint_mapped);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error("mapping the joints buffer", result));
+			}
+			auto* out = static_cast<float*>(joint_mapped);
+			for (const Mat4& matrix : joints.gathered()) {
+				for (int column = 0; column < 4; ++column) {
+					for (int row = 0; row < 4; ++row) {
+						*out = matrix[column][row];
+						++out;
+					}
+				}
+			}
+			vmaUnmapMemory(allocator, impl.joints_buffer.allocation());
 		}
 
 		const auto held_strength = [](float asked) {
@@ -2545,7 +2769,7 @@ namespace colby::engine {
 					}
 					const GpuMesh& mesh = impl.meshes[batch.mesh];
 					const GpuMaterial& material = impl.materials[batch.material];
-					VkPipeline pipeline = impl.maps->casting(local, batch.blend == Blend::Mask, false);
+					VkPipeline pipeline = impl.maps->casting(local, batch.blend == Blend::Mask, mesh.skinned());
 					if (pipeline == VK_NULL_HANDLE) {
 						continue;
 					}
@@ -2559,10 +2783,14 @@ namespace colby::engine {
 						mesh.vertices.get(),
 						shadow_instances.get(),
 						mesh.paint.get() != VK_NULL_HANDLE ? mesh.paint.get() : impl.plain_buffer.get(),
+						mesh.skin.get(),
 					};
-					const std::array<VkDeviceSize, 3> offsets{0, 0, 0};
+					const std::array<VkDeviceSize, 4> offsets{0, 0, 0, 0};
 					vkCmdBindVertexBuffers(impl.command, 0, 1, vertex_buffers.data(), offsets.data());
 					vkCmdBindVertexBuffers(impl.command, 2, 1, &vertex_buffers[2], &offsets[2]);
+					if (mesh.skinned()) {
+						vkCmdBindVertexBuffers(impl.command, 3, 1, &vertex_buffers[3], &offsets[3]);
+					}
 					vkCmdBindIndexBuffer(impl.command, mesh.indices.get(), 0, VK_INDEX_TYPE_UINT32);
 					std::uint32_t first_index = 0;
 					std::uint32_t index_count = mesh.index_count;
@@ -2713,8 +2941,14 @@ namespace colby::engine {
 				}
 				const GpuMesh& mesh = impl.meshes[batch.mesh];
 				const GpuMaterial& material = impl.materials[batch.material];
-				VkPipeline pipeline = batch.blend == Blend::Mask ? impl.prepass_masked_pipeline.get() :
-																   impl.prepass_opaque_pipeline.get();
+				VkPipeline pipeline = VK_NULL_HANDLE;
+				if (mesh.skinned()) {
+					pipeline = batch.blend == Blend::Mask ? impl.prepass_skinned_masked_pipeline.get() :
+															impl.prepass_skinned_opaque_pipeline.get();
+				} else {
+					pipeline = batch.blend == Blend::Mask ? impl.prepass_masked_pipeline.get() :
+															impl.prepass_opaque_pipeline.get();
+				}
 				if (pipeline != prepared_pipeline) {
 					vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 					prepared_pipeline = pipeline;
@@ -2725,10 +2959,14 @@ namespace colby::engine {
 					mesh.vertices.get(),
 					instances.get(),
 					mesh.paint.get() != VK_NULL_HANDLE ? mesh.paint.get() : impl.plain_buffer.get(),
+					mesh.skin.get(),
 				};
-				const std::array<VkDeviceSize, 3> offsets{0, 0, 0};
+				const std::array<VkDeviceSize, 4> offsets{0, 0, 0, 0};
 				vkCmdBindVertexBuffers(impl.command, 0, 1, vertex_buffers.data(), offsets.data());
 				vkCmdBindVertexBuffers(impl.command, 2, 1, &vertex_buffers[2], &offsets[2]);
+				if (mesh.skinned()) {
+					vkCmdBindVertexBuffers(impl.command, 3, 1, &vertex_buffers[3], &offsets[3]);
+				}
 				vkCmdBindIndexBuffer(impl.command, mesh.indices.get(), 0, VK_INDEX_TYPE_UINT32);
 				vkCmdDrawIndexed(impl.command, mesh.index_count, batch.count, 0, 0, batch.first);
 			}
@@ -2934,7 +3172,13 @@ namespace colby::engine {
 			}
 			const GpuMesh& mesh = impl.meshes[batch.mesh];
 			const GpuMaterial& material = impl.materials[batch.material];
-			VkPipeline pipeline = batch.blend == Blend::Mask ? impl.masked_pipeline.get() : impl.opaque_pipeline.get();
+			VkPipeline pipeline = VK_NULL_HANDLE;
+			if (mesh.skinned()) {
+				pipeline = batch.blend == Blend::Mask ? impl.skinned_masked_pipeline.get() :
+														impl.skinned_opaque_pipeline.get();
+			} else {
+				pipeline = batch.blend == Blend::Mask ? impl.masked_pipeline.get() : impl.opaque_pipeline.get();
+			}
 			if (pipeline != bound) {
 				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 				bound = pipeline;
@@ -2945,10 +3189,14 @@ namespace colby::engine {
 				mesh.vertices.get(),
 				instances.get(),
 				mesh.paint.get() != VK_NULL_HANDLE ? mesh.paint.get() : impl.plain_buffer.get(),
+				mesh.skin.get(),
 			};
-			const std::array<VkDeviceSize, 3> offsets{0, 0, 0};
+			const std::array<VkDeviceSize, 4> offsets{0, 0, 0, 0};
 			vkCmdBindVertexBuffers(impl.command, 0, 1, vertex_buffers.data(), offsets.data());
 			vkCmdBindVertexBuffers(impl.command, 2, 1, &vertex_buffers[2], &offsets[2]);
+			if (mesh.skinned()) {
+				vkCmdBindVertexBuffers(impl.command, 3, 1, &vertex_buffers[3], &offsets[3]);
+			}
 			vkCmdBindIndexBuffer(impl.command, mesh.indices.get(), 0, VK_INDEX_TYPE_UINT32);
 			std::uint32_t first_index = 0;
 			std::uint32_t index_count = mesh.index_count;
@@ -3102,6 +3350,30 @@ namespace colby::engine {
 
 	core::Result<DecalAtlasReadback> SceneRenderer::decal_atlas_readback() const {
 		return copied_decal_atlas(*impl_);
+	}
+
+	core::Result<std::vector<Mat4>> SceneRenderer::joints_readback() const {
+		const Impl& impl = *impl_;
+		std::vector<Mat4> out(impl.joint_count, Mat4(1.0F));
+		if (out.empty()) {
+			return out;
+		}
+		void* mapped = nullptr;
+		if (const VkResult result = vmaMapMemory(impl.gpu->allocator(), impl.joints_buffer.allocation(), &mapped);
+			result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("mapping the joints readback", result));
+		}
+		const auto* lanes = static_cast<const float*>(mapped);
+		for (Mat4& matrix : out) {
+			for (int column = 0; column < 4; ++column) {
+				for (int row = 0; row < 4; ++row) {
+					matrix[column][row] = *lanes;
+					++lanes;
+				}
+			}
+		}
+		vmaUnmapMemory(impl.gpu->allocator(), impl.joints_buffer.allocation());
+		return out;
 	}
 
 	core::Result<SceneNumericBuffers> SceneRenderer::numeric_buffers() {

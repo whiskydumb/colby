@@ -19,9 +19,13 @@ namespace colby::engine {
 		using core::Vec2;
 		using core::Vec3;
 		using core::abi::Blend;
+		using core::abi::Bone;
 		using core::abi::Material;
 		using core::abi::MaterialId;
+		using core::abi::MeshData;
 		using core::abi::MeshId;
+		using core::abi::SkeletonData;
+		using core::abi::SkinVertex;
 		using core::abi::Texel;
 		using core::abi::TextureData;
 		using core::abi::Transform;
@@ -129,6 +133,28 @@ namespace colby::engine {
 				.hidden = false,
 			});
 		}
+		/// the two-cube skinning fixture: left rigid on bone zero, right on bone one.
+		[[nodiscard]] MeshData skin_bar() {
+			MeshData data;
+			const std::array<SkinVertex, 2> pulls{
+				SkinVertex::rigid(0),
+				SkinVertex{.bones = {0, 5, 0, 0}, .weights = {128, 127, 0, 0}},
+			};
+			for (std::size_t piece_index = 0; piece_index < 2; ++piece_index) {
+				MeshData piece = core::abi::cube();
+				const auto base = static_cast<std::uint32_t>(data.vertices.size());
+				for (auto& vertex : piece.vertices) {
+					vertex.position[0] += piece_index == 0 ? 0.0F : 2.0F;
+				}
+				for (const std::uint32_t index : piece.indices) {
+					data.indices.push_back(index + base);
+				}
+				data.skin.insert(data.skin.end(), piece.vertices.size(), pulls[piece_index]);
+				data.vertices.insert(data.vertices.end(), piece.vertices.begin(), piece.vertices.end());
+			}
+			return data;
+		}
+
 	} // namespace
 
 	SceneDescription golden_scene_description() {
@@ -412,6 +438,51 @@ namespace colby::engine {
 		return scene;
 	}
 
+	SceneDescription skin_scene_description() {
+		SceneDescription scene;
+		scene.clear = Vec3(0.0F, 0.0F, 0.2F);
+		scene.ambient = Vec3(0.0F);
+		scene.light = Vec3(0.0F, 0.0F, -1.0F);
+		scene.camera.position = Vec3(0.0F, 0.0F, 5.0F);
+		scene.camera.target = Vec3(0.0F);
+		scene.camera.fov_y = 0.9F;
+		const MeshId mesh = scene.meshes.insert("bar", skin_bar());
+		SkeletonData elbow;
+		Bone root;
+		root.name = "root";
+		elbow.bones.push_back(root);
+		Bone arm;
+		arm.name = "arm";
+		arm.parent = 0;
+		arm.inverse_bind = core::Mat4(core::Vec4(1.0F, 0.0F, 0.0F, 0.0F), core::Vec4(0.0F, 1.0F, 0.0F, 0.0F),
+									  core::Vec4(0.0F, 0.0F, 1.0F, 0.0F), core::Vec4(-1.0F, 0.0F, 0.0F, 1.0F));
+		arm.rest = Transform::at(Vec3(1.0F, 0.0F, 0.0F));
+		elbow.bones.push_back(arm);
+		const auto skeleton = scene.skeleton_storage.insert("rig", elbow);
+		const auto pose =
+			scene.pose_storage.spawn(core::abi::Pose::resting(skeleton, scene.skeleton_storage.bones(skeleton)));
+		if (core::abi::Pose* held = scene.pose_storage.get_mut(pose)) {
+			Transform bent = Transform::at(Vec3(1.0F, 0.0F, 0.0F));
+			const float half = std::numbers::sqrt2_v<float> * 0.5F;
+			bent.rotation = Quat(half, 0.0F, 0.0F, half);
+			held->set(1, bent);
+		}
+		scene.pose_tables = true;
+		SceneEntity entity;
+		entity.transform = Transform::at(Vec3(-1.0F, -0.5F, 0.0F));
+		entity.renderable = core::abi::Renderable::create(mesh, Vec3(0.9F, 0.7F, 0.2F)).posed(pose);
+		scene.entities.push_back(entity);
+
+		Material masked = Material::DEFAULT;
+		masked.blend = Blend::Mask;
+		const MaterialId masked_id = scene.materials.insert("skin/masked", masked);
+		SceneEntity cutout;
+		cutout.transform = Transform::at(Vec3(-1.0F, 1.5F, -0.4F));
+		cutout.renderable = core::abi::Renderable::of(mesh, masked_id, Vec3(0.2F, 0.8F, 0.9F)).posed(pose);
+		scene.entities.push_back(cutout);
+		return scene;
+	}
+
 	struct SceneCapture::Impl {
 		Gpu* gpu = nullptr;
 		std::uint32_t width = 0;
@@ -509,6 +580,10 @@ namespace colby::engine {
 
 	core::Result<DecalAtlasReadback> SceneCapture::decal_atlas_readback() const {
 		return impl_->scene->decal_atlas_readback();
+	}
+
+	core::Result<std::vector<core::Mat4>> SceneCapture::joints_readback() const {
+		return impl_->scene->joints_readback();
 	}
 
 	core::Result<CapturedImage> SceneCapture::render(const SceneDescription& scene, const PostSettings& settings,

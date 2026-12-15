@@ -56,6 +56,7 @@ namespace colby::runtime {
 		constexpr std::string_view DECAL_DIFF_FLAG = "--decal-diff";
 		constexpr std::string_view HAZE_DIFF_FLAG = "--haze-diff";
 		constexpr std::string_view FOCUS_DIFF_FLAG = "--focus-diff";
+		constexpr std::string_view SKIN_DIFF_FLAG = "--skin-diff";
 		constexpr std::string_view STEPS_FLAG = "--steps";
 
 		struct Options {
@@ -72,6 +73,7 @@ namespace colby::runtime {
 			bool decal_diff = false;
 			bool haze_diff = false;
 			bool focus_diff = false;
+			bool skin_diff = false;
 			bool steps_mode = false;
 			std::uint32_t steps = 0;
 		};
@@ -151,6 +153,11 @@ namespace colby::runtime {
 
 				if (word == FOCUS_DIFF_FLAG) {
 					options.focus_diff = true;
+					continue;
+				}
+
+				if (word == SKIN_DIFF_FLAG) {
+					options.skin_diff = true;
 					continue;
 				}
 
@@ -1428,6 +1435,84 @@ namespace colby::runtime {
 			}
 			return {};
 		}
+		[[nodiscard]] core::Result<> skin_diff() {
+			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!opened) {
+				return std::unexpected(opened.error());
+			}
+			COLBY_DEFER(SDL_Quit());
+			engine::PostSettings settings;
+			settings.tonemap = 0;
+			settings.auto_exposure = false;
+			settings.exposure = 1.0F;
+			const engine::SceneDescription skin_scene = engine::skin_scene_description();
+			auto actual = opened->capture->render(skin_scene, settings, 0.0F);
+			if (!actual) {
+				return std::unexpected(actual.error());
+			}
+			engine::SceneDescription shadowed_skin = skin_scene;
+			shadowed_skin.shadows = true;
+			shadowed_skin.occlusion = true;
+			auto exercised = opened->capture->render(shadowed_skin, settings, 0.0F);
+			if (!exercised) {
+				return std::unexpected(exercised.error());
+			}
+			auto joints_result = opened->capture->joints_readback();
+			if (!joints_result) {
+				return std::unexpected(joints_result.error());
+			}
+			const std::vector<core::Mat4>& matrices = *joints_result;
+			const std::size_t matrix_count = matrices.size();
+			std::size_t numeric_mismatches = 0;
+			std::ifstream numeric_input(std::filesystem::path("tests") / "golden" / "scene_skin_numeric.txt");
+			std::string line;
+			std::size_t matrix_index = 0;
+			std::size_t lane_index = 0;
+			std::size_t expected_bones = 0;
+			while (std::getline(numeric_input, line)) {
+				std::istringstream parts(line);
+				std::string word;
+				if (!(parts >> word)) {
+					continue;
+				}
+				if (word == "bones") {
+					parts >> expected_bones;
+					continue;
+				}
+				if (word == "matrix") {
+					parts >> matrix_index;
+					lane_index = 0;
+					continue;
+				}
+				if (word.size() == 8 && matrix_index < matrices.size() && lane_index < 16) {
+					const auto expected = static_cast<std::uint32_t>(std::stoul(word, nullptr, 16));
+					const float lane =
+						matrices[matrix_index][static_cast<int>(lane_index / 4U)][static_cast<int>(lane_index % 4U)];
+					numeric_mismatches += std::bit_cast<std::uint32_t>(lane) == expected ? 0U : 1U;
+					++lane_index;
+				}
+			}
+			std::cout << std::format("skin numeric: bones={} mismatches={} result={}\n", matrix_count,
+									 numeric_mismatches,
+									 numeric_mismatches == 0 && matrix_count == expected_bones ? "pass" : "fail");
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_skin.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			if (const auto diffed =
+					finish_picture_diff(*expected, *actual, "scene_skin_actual.png", "scene_skin_diff.png", "skin");
+				!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			if (numeric_mismatches != 0 || matrix_count != expected_bones) {
+				return std::unexpected(core::Error::graphics("the skinning joint numbers differ bit-wise"));
+			}
+			return {};
+		}
+
 	} // namespace
 
 	core::Result<> run(const std::vector<std::string>& arguments) {
@@ -1465,6 +1550,9 @@ namespace colby::runtime {
 		}
 		if (options.focus_diff) {
 			return focus_diff();
+		}
+		if (options.skin_diff) {
+			return skin_diff();
 		}
 
 		if (options.steps_mode) {

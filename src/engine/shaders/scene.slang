@@ -158,6 +158,25 @@ struct VertexInput {
 	[[vk::location(15)]] float2 uv2;
 };
 
+struct SkinnedVertexInput {
+	[[vk::location(0)]] float3 position;
+	[[vk::location(1)]] float3 normal;
+	[[vk::location(2)]] float2 uv;
+	[[vk::location(3)]] float4 tangent;
+	[[vk::location(4)]] float4 model_0;
+	[[vk::location(5)]] float4 model_1;
+	[[vk::location(6)]] float4 model_2;
+	[[vk::location(7)]] float4 model_3;
+	[[vk::location(8)]] float4 tint;
+	[[vk::location(9)]] float4 surface;
+	[[vk::location(10)]] float4 normal_scale;
+	[[vk::location(11)]] uint4 skin;
+	[[vk::location(12)]] uint4 bones;
+	[[vk::location(13)]] float4 weights;
+	[[vk::location(14)]] float4 paint;
+	[[vk::location(15)]] float2 uv2;
+};
+
 struct VertexOutput {
 	float4 clip_position : SV_Position;
 	[[vk::location(0)]] float3 normal;
@@ -212,9 +231,58 @@ VertexOutput place(VertexInput vertex, VertexInput instance, float4x4 model) {
 	return output;
 }
 
+// rust shader.wgsl skinning(): a zero-count run is identity, and every bone
+// index past the end of its run reads the run's last matrix instead.
+float4x4 skinning(SkinnedVertexInput vertex) {
+	uint count = vertex.skin.y;
+	if (count == 0u) {
+		return float4x4(
+			1.0, 0.0, 0.0, 0.0,
+			0.0, 1.0, 0.0, 0.0,
+			0.0, 0.0, 1.0, 0.0,
+			0.0, 0.0, 0.0, 1.0,
+		);
+	}
+	uint at = vertex.skin.x;
+	uint last = count - 1u;
+	return joints[at + min(vertex.bones.x, last)] * vertex.weights.x +
+		joints[at + min(vertex.bones.y, last)] * vertex.weights.y +
+		joints[at + min(vertex.bones.z, last)] * vertex.weights.z +
+		joints[at + min(vertex.bones.w, last)] * vertex.weights.w;
+}
+
 [shader("vertex")]
 VertexOutput vertex_main(VertexInput vertex) {
 	return place(vertex, vertex, model_of(vertex));
+}
+
+VertexInput unskin(SkinnedVertexInput vertex) {
+	VertexInput out;
+	out.position = vertex.position;
+	out.normal = vertex.normal;
+	out.uv = vertex.uv;
+	out.tangent = vertex.tangent;
+	out.model_0 = vertex.model_0;
+	out.model_1 = vertex.model_1;
+	out.model_2 = vertex.model_2;
+	out.model_3 = vertex.model_3;
+	out.tint = vertex.tint;
+	out.surface = vertex.surface;
+	out.normal_scale = vertex.normal_scale;
+	out.skin = vertex.skin;
+	out.paint = vertex.paint;
+	out.uv2 = vertex.uv2;
+	return out;
+}
+
+float4x4 skinned_model(SkinnedVertexInput vertex) {
+	return mul(model_of(unskin(vertex)), skinning(vertex));
+}
+
+[shader("vertex")]
+VertexOutput vertex_skinned(SkinnedVertexInput vertex) {
+	VertexInput plain = unskin(vertex);
+	return place(plain, plain, skinned_model(vertex));
 }
 
 // the shading normal: the geometry's, turned by the map.

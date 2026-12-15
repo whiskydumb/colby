@@ -273,7 +273,7 @@ namespace colby::engine::shadow {
 	namespace {
 		constexpr std::uint32_t SLOT_COUNT = CASCADES + LOCAL_TILES;
 		constexpr VkDeviceSize SLOT_BYTES = 256;
-		constexpr std::uint32_t PIPELINE_COUNT = 4;
+		constexpr std::uint32_t PIPELINE_COUNT = 8;
 		constexpr VkDeviceSize MATRIX_BYTES = 64;
 
 		/// one matrix in the column-major byte order glam writes.
@@ -347,13 +347,25 @@ namespace colby::engine::shadow {
 		}
 
 		/// one static depth-only pipeline, biased for a cascade or unbiased for a lamp.
-		[[nodiscard]] core::Result<detail::UniqueHandle<VkPipeline>>
-		depth_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule shader, bool local, bool masked) {
-			const auto& vertex_layout = vkutil::static_mesh_vertex_input();
+		[[nodiscard]] core::Result<detail::UniqueHandle<VkPipeline>> depth_pipeline(VkDevice device,
+																					VkPipelineLayout layout,
+																					VkShaderModule shader, bool local,
+																					bool masked, bool skinned = false) {
+			const auto& static_layout = vkutil::static_mesh_vertex_input();
+			const auto& skinned_layout = vkutil::skinned_mesh_vertex_input();
+			const VkVertexInputBindingDescription* bindings =
+				skinned ? skinned_layout.bindings.data() : static_layout.bindings.data();
+			const auto binding_count =
+				static_cast<std::uint32_t>(skinned ? skinned_layout.bindings.size() : static_layout.bindings.size());
+			const auto attribute_count = skinned ? skinned_layout.attributes.size() : static_layout.attributes.size();
+			const VkVertexInputAttributeDescription* attribute_source =
+				skinned ? skinned_layout.attributes.data() : static_layout.attributes.data();
 			std::vector<VkVertexInputAttributeDescription> attributes;
-			for (const VkVertexInputAttributeDescription& attribute : vertex_layout.attributes) {
+			for (std::size_t at = 0; at < attribute_count; ++at) {
+				const VkVertexInputAttributeDescription& attribute = attribute_source[at];
 				const bool model = attribute.location >= 4 && attribute.location <= 7;
-				const bool shared = attribute.location == 0 || model;
+				const bool bones = attribute.location == 11 || attribute.location == 12 || attribute.location == 13;
+				const bool shared = attribute.location == 0 || model || (skinned && bones);
 				const bool cutout = attribute.location == 2 || attribute.location == 9 || attribute.location == 14;
 				if (shared || (masked && cutout)) {
 					attributes.push_back(attribute);
@@ -364,15 +376,21 @@ namespace colby::engine::shadow {
 			stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 			stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
 			stages[0].module = shader;
-			stages[0].pName = masked ? "vertex_masked" : "vertex_main";
+			const char* vertex_entry = "vertex_main";
+			if (skinned) {
+				vertex_entry = masked ? "vertex_masked_skinned" : "vertex_skinned";
+			} else if (masked) {
+				vertex_entry = "vertex_masked";
+			}
+			stages[0].pName = vertex_entry;
 			stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 			stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 			stages[1].module = shader;
 			stages[1].pName = "fragment_masked";
 			VkPipelineVertexInputStateCreateInfo vertex_input{};
 			vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-			vertex_input.vertexBindingDescriptionCount = static_cast<std::uint32_t>(vertex_layout.bindings.size());
-			vertex_input.pVertexBindingDescriptions = vertex_layout.bindings.data();
+			vertex_input.vertexBindingDescriptionCount = binding_count;
+			vertex_input.pVertexBindingDescriptions = bindings;
 			vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size());
 			vertex_input.pVertexAttributeDescriptions = attributes.data();
 			VkPipelineInputAssemblyStateCreateInfo assembly{};
@@ -533,12 +551,16 @@ namespace colby::engine::shadow {
 		impl->layout = vkutil::device_handle<VkPipelineLayout, vkDestroyPipelineLayout>(device, held_layout);
 		for (std::uint32_t local = 0; local <= 1; ++local) {
 			for (std::uint32_t masked = 0; masked <= 1; ++masked) {
-				const auto index = (static_cast<std::size_t>(local) * 2U) + masked;
-				auto pipeline = depth_pipeline(device, impl->layout.get(), *loaded, local != 0, masked != 0);
-				if (!pipeline) {
-					return std::unexpected(pipeline.error());
+				for (std::uint32_t skinned = 0; skinned <= 1; ++skinned) {
+					const auto index =
+						(static_cast<std::size_t>(local) * 4U) + (static_cast<std::size_t>(masked) * 2U) + skinned;
+					auto pipeline =
+						depth_pipeline(device, impl->layout.get(), *loaded, local != 0, masked != 0, skinned != 0);
+					if (!pipeline) {
+						return std::unexpected(pipeline.error());
+					}
+					impl->pipelines[index] = std::move(*pipeline);
 				}
-				impl->pipelines[index] = std::move(*pipeline);
 			}
 		}
 
@@ -619,10 +641,8 @@ namespace colby::engine::shadow {
 	}
 
 	VkPipeline Maps::casting(bool local, bool masked, bool skinned) const {
-		if (skinned) {
-			return VK_NULL_HANDLE;
-		}
-		const auto index = static_cast<std::size_t>(local ? 2U : 0U) + static_cast<std::size_t>(masked ? 1U : 0U);
+		const auto index = static_cast<std::size_t>(local ? 4U : 0U) + static_cast<std::size_t>(masked ? 2U : 0U) +
+						   static_cast<std::size_t>(skinned ? 1U : 0U);
 		return impl_->pipelines[index].get();
 	}
 

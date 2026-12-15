@@ -40,6 +40,9 @@ namespace colby::engine {
 	/// the base golden with the lens focused into the scene.
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription focus_scene_description();
 
+	/// two cubes on a two-bone elbow, the far half bent a quarter turn.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription skin_scene_description();
+
 	/// a synchronous one-frame renderer of the whole hdr pipeline.
 	class COLBY_ENGINE_API SceneCapture {
 	public:
@@ -80,6 +83,9 @@ namespace colby::engine {
 
 		/// the exact gpu decal atlas bytes from the last frame.
 		[[nodiscard]] core::Result<DecalAtlasReadback> decal_atlas_readback() const;
+
+		/// the joint matrices uploaded for the last frame.
+		[[nodiscard]] core::Result<std::vector<core::Mat4>> joints_readback() const;
 
 		struct Impl;
 

@@ -171,6 +171,44 @@ namespace colby::engine::vkutil {
 		return input;
 	}
 
+	/// the four vertex/input streams of one skinned batch.
+	struct SkinnedMeshVertexInput {
+		std::array<VkVertexInputBindingDescription, 4> bindings{};
+		std::array<VkVertexInputAttributeDescription, 16> attributes{};
+	};
+
+	/// the shared skinned-batch vertex layout: the static streams plus bones and weights.
+	///
+	/// bones arrive as four u16 and weights as four unorm8 fractions of 255,
+	/// exactly the 12-byte `SkinVertex` abi.
+	[[nodiscard]] inline const SkinnedMeshVertexInput& skinned_mesh_vertex_input() {
+		static const StaticMeshVertexInput& still = static_mesh_vertex_input();
+		static const SkinnedMeshVertexInput input = [] {
+			SkinnedMeshVertexInput out{};
+			std::copy(still.bindings.begin(), still.bindings.end(), out.bindings.begin());
+			out.bindings[3] = VkVertexInputBindingDescription{
+				.binding = 3,
+				.stride = 12,
+				.inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+			};
+			std::copy(still.attributes.begin(), still.attributes.end(), out.attributes.begin());
+			out.attributes[14] = VkVertexInputAttributeDescription{
+				.location = 12,
+				.binding = 3,
+				.format = VK_FORMAT_R16G16B16A16_UINT,
+				.offset = 0,
+			};
+			out.attributes[15] = VkVertexInputAttributeDescription{
+				.location = 13,
+				.binding = 3,
+				.format = VK_FORMAT_R8G8B8A8_UNORM,
+				.offset = 8,
+			};
+			return out;
+		}();
+		return input;
+	}
+
 	/// the description of one descriptor binding.
 	[[nodiscard]] constexpr VkDescriptorSetLayoutBinding binding(std::uint32_t number, VkDescriptorType type,
 																 VkShaderStageFlags stages) {

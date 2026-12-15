@@ -19,12 +19,14 @@ use std::{fmt::Write as _, path::Path, process::ExitCode};
 
 use colby_core::{
 	abi::{
-		Decal, Light, LightKind, Material, MeshId, Renderable, Texel, TextureData, Transform,
-		World,
+		Decal, Light, LightKind, Material, MeshData, MeshId, Pose, Renderable, SkinVertex, Texel,
+		TextureData, Transform, World,
 		cvar::Value,
 		material::{Blend, MaterialId},
+		mesh,
+		skeleton::{Bone, SkeletonData},
 	},
-	glam::{Quat, Vec3},
+	glam::{Mat4, Quat, Vec3},
 };
 use colby_engine::{Capture, Gpu, Image, wgpu::Backends};
 
@@ -1228,6 +1230,105 @@ fn fingerprint(image: &Image) {
 	}
 }
 
+fn skin_bar() -> MeshData {
+	let mut data = MeshData::default();
+	for (along, pull) in [0.0_f32, 2.0]
+		.into_iter()
+		.zip([SkinVertex::rigid(0), SkinVertex {
+			bones: [0, 5, 0, 0],
+			weights: [128, 127, 0, 0],
+		}]) {
+		let mut piece = mesh::cube();
+		let base = u32::try_from(data.vertices.len()).expect("the bar is small");
+		for vertex in &mut piece.vertices {
+			vertex.position[0] += along;
+		}
+		data.indices
+			.extend(piece.indices.iter().map(|index| index + base));
+		data.skin
+			.extend(std::iter::repeat_n(pull, piece.vertices.len()));
+		data.vertices.extend(piece.vertices);
+	}
+	data
+}
+
+fn skin_world() -> (World, colby_core::abi::PoseId) {
+	let mut world = World::new();
+	world.post.tonemap = colby_core::abi::ToneMap::None;
+	world.post.auto_exposure = false;
+	world.post.exposure = 1.0;
+	world.clear = Vec3::new(0.0, 0.0, 0.2);
+	world.ambient = Vec3::ZERO;
+	world.light = Vec3::NEG_Z;
+	world.camera.position = Vec3::new(0.0, 0.0, 5.0);
+	world.camera.target = Vec3::ZERO;
+	world.camera.fov_y = 0.9;
+	world.cvars.var("r.msaa", Value::Float(4.0), "");
+	assert!(world.cvars.set("r.msaa", "1"), "r.msaa takes 1");
+	let mesh_id = world.meshes.insert("bar", skin_bar());
+	let skeleton = world.skeletons.insert("rig", SkeletonData {
+		bones: vec![
+			Bone {
+				name: "root".to_owned(),
+				..Bone::default()
+			},
+			Bone {
+				name: "arm".to_owned(),
+				parent: 0,
+				inverse_bind: Mat4::from_translation(Vec3::NEG_X),
+				rest: Transform::at(Vec3::X),
+			},
+		],
+	});
+	let pose = world
+		.poses
+		.spawn(Pose::resting(skeleton, world.skeletons.bones(skeleton)));
+	world
+		.poses
+		.get_mut(pose)
+		.expect("the pose is there")
+		.set(1, Transform {
+			rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+			..Transform::at(Vec3::X)
+		});
+	let id = world
+		.entities
+		.spawn_at(Transform::at(Vec3::new(-1.0, -0.5, 0.0)));
+	world
+		.entities
+		.set_renderable(id, Renderable::new(mesh_id, Vec3::new(0.9, 0.7, 0.2)).posed(pose));
+
+	let masked = world
+		.materials
+		.insert("skin/masked", Material { blend: Blend::Mask, ..Material::DEFAULT });
+	let second = world
+		.entities
+		.spawn_at(Transform::at(Vec3::new(-1.0, 1.5, -0.4)));
+	world.entities.set_renderable(
+		second,
+		Renderable::of(mesh_id, masked, Vec3::new(0.2, 0.8, 0.9)).posed(pose),
+	);
+	(world, pose)
+}
+
+fn write_skin(gpu: &Gpu) -> Result<(), String> {
+	let (mut world, pose) = skin_world();
+	write_capture(gpu, &mut world, "scene_skin")?;
+	let mut matrices = Vec::new();
+	let count = world.render_skinning(pose, &mut matrices);
+	let mut text = format!("scene_skin_numeric version 1\nbones {count}\n");
+	for (index, matrix) in matrices.iter().enumerate() {
+		writeln!(text, "matrix {index}").expect("a string writes itself");
+		for lane in matrix.to_cols_array() {
+			writeln!(text, "{lane:08x}", lane = lane.to_bits()).expect("a string writes itself");
+		}
+	}
+	std::fs::write(format!("{GOLDEN_DIR}/scene_skin_numeric.txt"), text)
+		.map_err(|error| format!("the skin numbers write themselves: {error}"))?;
+	println!("wrote {GOLDEN_DIR}/scene_skin.png and scene_skin_numeric.txt");
+	Ok(())
+}
+
 /// The materials and geometry golden, cold.
 fn write_pbr(gpu: &Gpu) -> Result<(), String> {
 	let (mut world, ids) = golden_world();
@@ -1467,6 +1568,9 @@ fn run() -> Result<(), String> {
 	}
 	if std::env::args().any(|argument| argument == "--focus") {
 		return write_focus(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--skin") {
+		return write_skin(&gpu);
 	}
 	write_pbr(&gpu)?;
 	write_shadows(&gpu)?;

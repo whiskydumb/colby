@@ -8,6 +8,8 @@
 #include "core/abi/entity.hpp"
 #include "core/abi/material.hpp"
 #include "core/abi/mesh.hpp"
+#include "core/abi/pose.hpp"
+#include "core/abi/skeleton.hpp"
 #include "core/abi/texture.hpp"
 #include "core/error.hpp"
 #include "engine/api.hpp"
@@ -50,6 +52,16 @@ namespace colby::engine {
 		core::abi::Meshes meshes;
 		core::abi::Textures textures;
 		core::abi::Materials materials;
+		/// pose storage a harness can fill in place; used only when `pose_tables` is set.
+		core::abi::Poses pose_storage;
+		core::abi::Skeletons skeleton_storage;
+		bool pose_tables = false;
+		/// the pose table skinned renderables name, or null for the storage above.
+		const core::abi::Poses* poses = nullptr;
+		/// the skeleton registry those poses resolve against.
+		const core::abi::Skeletons* skeletons = nullptr;
+		/// how far past the previous step this frame's poses sit.
+		float pose_interpolation = 1.0F;
 		std::vector<SceneEntity> entities;
 		core::abi::Camera camera;
 		core::Vec3 clear{0.0F};
@@ -143,6 +155,9 @@ namespace colby::engine {
 
 		/// copies the gpu decal atlas out, for exact data-side comparison.
 		[[nodiscard]] core::Result<DecalAtlasReadback> decal_atlas_readback() const;
+
+		/// copies the joint matrices gathered and uploaded for the last frame.
+		[[nodiscard]] core::Result<std::vector<core::Mat4>> joints_readback() const;
 
 		struct Impl;
 
