@@ -444,6 +444,28 @@ impl Strew {
 			ground: Mat4::from_cols_array(&held.built.ground),
 		})
 	}
+
+	/// Every buffer's integer state, flattened for the golden harnesses.
+	pub(crate) fn held_values(&self) -> Vec<u32> {
+		let mut out = Vec::new();
+		for (slot, held) in self.held.iter().enumerate() {
+			let Some(held) = held else { continue };
+			out.extend([
+				u32::try_from(slot).unwrap_or(u32::MAX),
+				u32::try_from(held.count).unwrap_or(u32::MAX),
+				u32::try_from(held.room).unwrap_or(u32::MAX),
+				held.built.revision,
+				held.built.digest[0],
+				held.built.digest[1],
+				match held.refused {
+					| None => 0,
+					| Some(Refused::Blended) => 1,
+					| Some(Refused::Boned) => 2,
+				},
+			]);
+		}
+		out
+	}
 }
 
 /// How one strewing's copies are drawn, as the buffer holding them was built.

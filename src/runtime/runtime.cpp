@@ -33,6 +33,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <string_view>
 #include <system_error>
@@ -63,6 +64,7 @@ namespace colby::runtime {
 		constexpr std::string_view ALPHA_DIFF_FLAG = "--alpha-diff";
 		constexpr std::string_view DETAIL_DIFF_FLAG = "--detail-diff";
 		constexpr std::string_view COVER_DIFF_FLAG = "--cover-diff";
+		constexpr std::string_view STREW_DIFF_FLAG = "--strew-diff";
 		constexpr std::string_view STEPS_FLAG = "--steps";
 
 		struct Options {
@@ -83,6 +85,7 @@ namespace colby::runtime {
 			bool alpha_diff = false;
 			bool detail_diff = false;
 			bool cover_diff = false;
+			bool strew_diff = false;
 			bool steps_mode = false;
 			std::uint32_t steps = 0;
 		};
@@ -182,6 +185,11 @@ namespace colby::runtime {
 
 				if (word == COVER_DIFF_FLAG) {
 					options.cover_diff = true;
+					continue;
+				}
+
+				if (word == STREW_DIFF_FLAG) {
+					options.strew_diff = true;
 					continue;
 				}
 
@@ -1731,6 +1739,78 @@ namespace colby::runtime {
 			return {};
 		}
 
+		[[nodiscard]] core::Result<> strew_diff() {
+			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!opened) {
+				return std::unexpected(opened.error());
+			}
+			COLBY_DEFER(SDL_Quit());
+			engine::SceneDescription scene = engine::strew_scene_description();
+			auto actual = opened->capture->render(scene, numeric_post(), 0.0F);
+			if (!actual) {
+				return std::unexpected(actual.error());
+			}
+			const engine::StrewReadback strew = opened->capture->strew_readback();
+			std::string numeric =
+				std::format("scene_strew_numeric version 1\nsize 1280 720\npieces {} patches {}\nruns {}\n",
+							strew.pieces, strew.patches, strew.runs.size());
+			for (std::size_t index = 0; index < strew.runs.size(); ++index) {
+				const engine::StrewRunReadback& run = strew.runs[index];
+				numeric +=
+					std::format("run {} slot {} mesh {} material {} level {} first {} count {} masked {} probed {}\n",
+								index, run.slot, run.mesh, run.material, static_cast<std::uint32_t>(run.level),
+								run.first, run.count, run.masked ? 1 : 0, run.probed ? 1 : 0);
+			}
+			numeric += std::format("shadow_runs {}\n", strew.shadow_runs.size());
+			for (std::size_t index = 0; index < strew.shadow_runs.size(); ++index) {
+				const engine::StrewRunReadback& run = strew.shadow_runs[index];
+				numeric += std::format(
+					"shadow {} map {} slot {} mesh {} material {} level {} first {} count {} masked {} probed {}\n",
+					index, run.map, run.slot, run.mesh, run.material, static_cast<std::uint32_t>(run.level), run.first,
+					run.count, run.masked ? 1 : 0, run.probed ? 1 : 0);
+			}
+			numeric += std::format("buffers {}\n", strew.buffers.size());
+			for (const engine::StrewBufferReadback& buffer : strew.buffers) {
+				numeric += std::format(
+					"buffer slot {} copies {} room {} revision {} digest_low {} digest_high {} refused {}\n",
+					buffer.slot, buffer.copies, buffer.room, buffer.revision, buffer.digest_low, buffer.digest_high,
+					buffer.refused);
+			}
+			if (const auto checked =
+					exact_numeric_text(std::filesystem::path("tests") / "golden" / "scene_strew.txt", numeric, "strew");
+				!checked) {
+				return std::unexpected(checked.error());
+			}
+			scene.strew_enabled = false;
+			auto control = opened->capture->render(scene, numeric_post(), 0.0F);
+			if (!control) {
+				return std::unexpected(control.error());
+			}
+			const engine::StrewReadback disabled = opened->capture->strew_readback();
+			const std::uint32_t disabled_copies = std::accumulate(
+				disabled.runs.begin(), disabled.runs.end(), 0U,
+				[](std::uint32_t total, const engine::StrewRunReadback& run) { return total + run.count; });
+			const bool control_pass = disabled.runs.empty() && disabled.shadow_runs.empty() && disabled_copies == 0;
+			std::cout << std::format("strew control: disabled_copies={} result={}\n", disabled_copies,
+									 control_pass ? "pass" : "fail");
+			if (!control_pass) {
+				return std::unexpected(core::Error::graphics("the strew-disabled control still draws copies"));
+			}
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_strew.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			if (const auto diffed =
+					finish_picture_diff(*expected, *actual, "scene_strew_actual.png", "scene_strew_diff.png", "strew");
+				!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			return {};
+		}
+
 	} // namespace
 
 	core::Result<> run(const std::vector<std::string>& arguments) {
@@ -1780,6 +1860,9 @@ namespace colby::runtime {
 		}
 		if (options.cover_diff) {
 			return cover_diff();
+		}
+		if (options.strew_diff) {
+			return strew_diff();
 		}
 
 		if (options.steps_mode) {

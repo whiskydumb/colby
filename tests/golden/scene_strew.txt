@@ -1,0 +1,86 @@
+scene_strew_numeric version 1
+size 1280 720
+pieces 450 patches 48
+runs 21
+run 0 slot 1 mesh 5 material 4 level 2 first 0 count 5 masked 0 probed 0
+run 1 slot 1 mesh 5 material 4 level 2 first 13 count 6 masked 0 probed 0
+run 2 slot 1 mesh 5 material 4 level 2 first 28 count 9 masked 0 probed 0
+run 3 slot 1 mesh 5 material 4 level 2 first 50 count 3 masked 0 probed 0
+run 4 slot 1 mesh 5 material 4 level 2 first 68 count 13 masked 0 probed 0
+run 5 slot 1 mesh 5 material 4 level 2 first 84 count 16 masked 0 probed 0
+run 6 slot 1 mesh 5 material 4 level 2 first 101 count 8 masked 0 probed 0
+run 7 slot 1 mesh 5 material 4 level 2 first 111 count 10 masked 0 probed 0
+run 8 slot 1 mesh 5 material 4 level 2 first 128 count 52 masked 0 probed 0
+run 9 slot 1 mesh 5 material 4 level 1 first 197 count 26 masked 0 probed 0
+run 10 slot 2 mesh 5 material 5 level 2 first 0 count 1 masked 1 probed 0
+run 11 slot 2 mesh 5 material 5 level 2 first 6 count 3 masked 1 probed 0
+run 12 slot 2 mesh 5 material 5 level 2 first 19 count 2 masked 1 probed 0
+run 13 slot 2 mesh 5 material 5 level 2 first 38 count 2 masked 1 probed 0
+run 14 slot 2 mesh 5 material 5 level 2 first 41 count 6 masked 1 probed 0
+run 15 slot 2 mesh 5 material 5 level 2 first 49 count 3 masked 1 probed 0
+run 16 slot 2 mesh 5 material 5 level 2 first 54 count 4 masked 1 probed 0
+run 17 slot 2 mesh 5 material 5 level 2 first 63 count 6 masked 1 probed 0
+run 18 slot 2 mesh 5 material 5 level 1 first 69 count 8 masked 1 probed 0
+run 19 slot 2 mesh 5 material 5 level 2 first 77 count 11 masked 1 probed 0
+run 20 slot 2 mesh 5 material 5 level 1 first 98 count 15 masked 1 probed 0
+shadow_runs 56
+shadow 0 map 0 slot 1 mesh 5 material 4 level 1 first 197 count 26 masked 0 probed 0
+shadow 1 map 0 slot 2 mesh 5 material 5 level 1 first 98 count 8 masked 1 probed 0
+shadow 2 map 1 slot 1 mesh 5 material 4 level 2 first 84 count 16 masked 0 probed 0
+shadow 3 map 1 slot 1 mesh 5 material 4 level 2 first 128 count 30 masked 0 probed 0
+shadow 4 map 1 slot 1 mesh 5 material 4 level 1 first 183 count 40 masked 0 probed 0
+shadow 5 map 1 slot 2 mesh 5 material 5 level 2 first 41 count 6 masked 1 probed 0
+shadow 6 map 1 slot 2 mesh 5 material 5 level 2 first 63 count 6 masked 1 probed 0
+shadow 7 map 1 slot 2 mesh 5 material 5 level 1 first 69 count 8 masked 1 probed 0
+shadow 8 map 1 slot 2 mesh 5 material 5 level 2 first 77 count 7 masked 1 probed 0
+shadow 9 map 1 slot 2 mesh 5 material 5 level 1 first 90 count 23 masked 1 probed 0
+shadow 10 map 2 slot 1 mesh 5 material 4 level 2 first 0 count 5 masked 0 probed 0
+shadow 11 map 2 slot 1 mesh 5 material 4 level 2 first 13 count 6 masked 0 probed 0
+shadow 12 map 2 slot 1 mesh 5 material 4 level 2 first 28 count 9 masked 0 probed 0
+shadow 13 map 2 slot 1 mesh 5 material 4 level 2 first 50 count 3 masked 0 probed 0
+shadow 14 map 2 slot 1 mesh 5 material 4 level 2 first 68 count 13 masked 0 probed 0
+shadow 15 map 2 slot 1 mesh 5 material 4 level 2 first 84 count 16 masked 0 probed 0
+shadow 16 map 2 slot 1 mesh 5 material 4 level 2 first 101 count 8 masked 0 probed 0
+shadow 17 map 2 slot 1 mesh 5 material 4 level 2 first 111 count 10 masked 0 probed 0
+shadow 18 map 2 slot 1 mesh 5 material 4 level 2 first 128 count 52 masked 0 probed 0
+shadow 19 map 2 slot 1 mesh 5 material 4 level 1 first 183 count 40 masked 0 probed 0
+shadow 20 map 2 slot 1 mesh 5 material 4 level 2 first 223 count 18 masked 0 probed 0
+shadow 21 map 2 slot 2 mesh 5 material 5 level 2 first 0 count 1 masked 1 probed 0
+shadow 22 map 2 slot 2 mesh 5 material 5 level 2 first 6 count 3 masked 1 probed 0
+shadow 23 map 2 slot 2 mesh 5 material 5 level 2 first 19 count 2 masked 1 probed 0
+shadow 24 map 2 slot 2 mesh 5 material 5 level 2 first 38 count 2 masked 1 probed 0
+shadow 25 map 2 slot 2 mesh 5 material 5 level 2 first 41 count 6 masked 1 probed 0
+shadow 26 map 2 slot 2 mesh 5 material 5 level 2 first 49 count 3 masked 1 probed 0
+shadow 27 map 2 slot 2 mesh 5 material 5 level 2 first 54 count 4 masked 1 probed 0
+shadow 28 map 2 slot 2 mesh 5 material 5 level 2 first 63 count 6 masked 1 probed 0
+shadow 29 map 2 slot 2 mesh 5 material 5 level 1 first 69 count 8 masked 1 probed 0
+shadow 30 map 2 slot 2 mesh 5 material 5 level 2 first 77 count 11 masked 1 probed 0
+shadow 31 map 2 slot 2 mesh 5 material 5 level 1 first 90 count 23 masked 1 probed 0
+shadow 32 map 2 slot 2 mesh 5 material 5 level 2 first 113 count 4 masked 1 probed 0
+shadow 33 map 3 slot 1 mesh 5 material 4 level 2 first 0 count 5 masked 0 probed 0
+shadow 34 map 3 slot 1 mesh 5 material 4 level 2 first 13 count 6 masked 0 probed 0
+shadow 35 map 3 slot 1 mesh 5 material 4 level 2 first 28 count 9 masked 0 probed 0
+shadow 36 map 3 slot 1 mesh 5 material 4 level 2 first 50 count 3 masked 0 probed 0
+shadow 37 map 3 slot 1 mesh 5 material 4 level 2 first 68 count 13 masked 0 probed 0
+shadow 38 map 3 slot 1 mesh 5 material 4 level 2 first 84 count 16 masked 0 probed 0
+shadow 39 map 3 slot 1 mesh 5 material 4 level 2 first 101 count 8 masked 0 probed 0
+shadow 40 map 3 slot 1 mesh 5 material 4 level 2 first 111 count 10 masked 0 probed 0
+shadow 41 map 3 slot 1 mesh 5 material 4 level 2 first 128 count 52 masked 0 probed 0
+shadow 42 map 3 slot 1 mesh 5 material 4 level 1 first 183 count 40 masked 0 probed 0
+shadow 43 map 3 slot 1 mesh 5 material 4 level 2 first 223 count 18 masked 0 probed 0
+shadow 44 map 3 slot 2 mesh 5 material 5 level 2 first 0 count 1 masked 1 probed 0
+shadow 45 map 3 slot 2 mesh 5 material 5 level 2 first 6 count 3 masked 1 probed 0
+shadow 46 map 3 slot 2 mesh 5 material 5 level 2 first 19 count 2 masked 1 probed 0
+shadow 47 map 3 slot 2 mesh 5 material 5 level 2 first 38 count 2 masked 1 probed 0
+shadow 48 map 3 slot 2 mesh 5 material 5 level 2 first 41 count 6 masked 1 probed 0
+shadow 49 map 3 slot 2 mesh 5 material 5 level 2 first 49 count 3 masked 1 probed 0
+shadow 50 map 3 slot 2 mesh 5 material 5 level 2 first 54 count 4 masked 1 probed 0
+shadow 51 map 3 slot 2 mesh 5 material 5 level 2 first 63 count 6 masked 1 probed 0
+shadow 52 map 3 slot 2 mesh 5 material 5 level 1 first 69 count 8 masked 1 probed 0
+shadow 53 map 3 slot 2 mesh 5 material 5 level 2 first 77 count 11 masked 1 probed 0
+shadow 54 map 3 slot 2 mesh 5 material 5 level 1 first 90 count 23 masked 1 probed 0
+shadow 55 map 3 slot 2 mesh 5 material 5 level 2 first 113 count 4 masked 1 probed 0
+buffers 3
+buffer slot 1 copies 242 room 242 revision 1 digest_low 3928573244 digest_high 1890061902 refused 0
+buffer slot 2 copies 118 room 118 revision 2 digest_low 641549136 digest_high 34044085 refused 0
+buffer slot 3 copies 0 room 1 revision 3 digest_low 2546385669 digest_high 2463647337 refused 1

@@ -10,6 +10,7 @@
 #include "core/abi/mesh.hpp"
 #include "core/abi/pose.hpp"
 #include "core/abi/skeleton.hpp"
+#include "core/abi/strew_layout.hpp"
 #include "core/abi/texture.hpp"
 #include "core/error.hpp"
 #include "engine/api.hpp"
@@ -30,8 +31,14 @@ namespace colby::engine {
 	struct SceneEntity {
 		/// what it draws.
 		core::abi::Renderable renderable;
-		/// where it is drawn.
+		/// where it is drawn, local to its parent when it has one.
 		core::abi::Transform transform;
+		/// its generational handle, for strewing layouts and hierarchy lookup.
+		core::abi::EntityId id = core::abi::EntityId::NONE;
+		/// what it hangs off, or NONE for a root.
+		core::abi::EntityId parent = core::abi::EntityId::NONE;
+		/// its strewing record; a nonzero rule means the mesh itself is not drawn here.
+		core::abi::Strewing strewing = core::abi::Strewing::NONE;
 		/// whether the frame leaves it out.
 		bool hidden = false;
 		/// what it shines, when it shines anything.
@@ -65,6 +72,10 @@ namespace colby::engine {
 		/// how far past the previous step this frame's poses sit.
 		float pose_interpolation = 1.0F;
 		std::vector<SceneEntity> entities;
+		/// what the strewing entities laid, keyed exactly as the core table is.
+		core::abi::Strewn strewn;
+		/// the `r.strew` switch: off lays nothing away, but draws no copies.
+		bool strew_enabled = true;
 		core::abi::Camera camera;
 		core::Vec3 clear{0.0F};
 		core::Vec3 light{0.0F, -1.0F, 0.0F};
@@ -143,6 +154,42 @@ namespace colby::engine {
 		std::vector<SceneBatchReadback> shadow;
 	};
 
+	/// one joined strewn run of the last frame, exactly as the draw lists hold it.
+	struct StrewRunReadback {
+		std::uint32_t slot = 0;
+		std::uint32_t map = UINT32_MAX;
+		std::uint32_t mesh = 0;
+		std::uint32_t material = 0;
+		std::uint32_t first = 0;
+		std::uint32_t count = 0;
+		std::uint8_t level = 0;
+		bool masked = false;
+		bool probed = false;
+	};
+
+	/// one per-slot strewing buffer state, for verification harnesses only.
+	struct StrewBufferReadback {
+		std::uint32_t slot = 0;
+		std::uint32_t copies = 0;
+		std::uint32_t room = 0;
+		std::uint32_t revision = 0;
+		std::uint32_t digest_low = 0;
+		std::uint32_t digest_high = 0;
+		/// nought drawn, one blended-refused, two boned-refused.
+		std::uint32_t refused = 0;
+	};
+
+	/// the integer strewing state of the last frame.
+	struct StrewReadback {
+		std::uint32_t pieces = 0;
+		std::uint32_t patches = 0;
+		std::uint32_t drawn = 0;
+		std::uint32_t cast = 0;
+		std::vector<StrewRunReadback> runs;
+		std::vector<StrewRunReadback> shadow_runs;
+		std::vector<StrewBufferReadback> buffers;
+	};
+
 	/// the integer outputs of the gpu cover pass, read back after the synchronous frame.
 	struct CoverReadback {
 		bool ran = false;
@@ -206,6 +253,9 @@ namespace colby::engine {
 
 		/// the integer outputs of the last frame's gpu cover pass, for verification harnesses only.
 		[[nodiscard]] core::Result<CoverReadback> cover_readback() const;
+
+		/// the integer strewing state of the last frame, for verification harnesses only.
+		[[nodiscard]] StrewReadback strew_readback() const;
 
 		struct Impl;
 

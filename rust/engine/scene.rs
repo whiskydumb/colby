@@ -2274,6 +2274,43 @@ impl Scene {
 		}
 	}
 
+	/// The picture and shadow runs of the last frame's strewings, flattened for
+	/// the golden scene harness: slot, map (`u32::MAX` for the picture), mesh,
+	/// material, level, first, count, masked and probed.
+	#[must_use]
+	pub fn strew_run_values(&self) -> Vec<u32> {
+		let mut out = vec![u32::try_from(self.strew.drawn().len()).unwrap_or(u32::MAX)];
+		fn write(out: &mut Vec<u32>, run: &strew::Run, map: u32) {
+			out.extend([
+				u32::try_from(run.slot).unwrap_or(u32::MAX),
+				map,
+				u32::try_from(run.mesh).unwrap_or(u32::MAX),
+				u32::try_from(run.material).unwrap_or(u32::MAX),
+				u32::from(run.level),
+				run.first,
+				run.count,
+				u32::from(run.masked),
+				u32::from(run.probed),
+			]);
+		}
+		for run in self.strew.drawn() {
+			write(&mut out, run, u32::MAX);
+		}
+		let total: usize = (0..MAPS).map(|map| self.strew.cast(map).len()).sum();
+		out.push(u32::try_from(total).unwrap_or(u32::MAX));
+		for map in 0..MAPS {
+			for run in self.strew.cast(map) {
+				write(&mut out, run, u32::try_from(map).unwrap_or(u32::MAX));
+			}
+		}
+		out
+	}
+
+	/// Every strewing buffer's integer state, flattened for the golden scene
+	/// harness: slot, copies, room, revision, digest low/high and refusal.
+	#[must_use]
+	pub fn strew_buffer_values(&self) -> Vec<u32> { self.strew.held_values() }
+
 	/// Whether the particle pipelines have been built.
 	///
 	/// The one table here built lazily, and the one whose failure to build is

@@ -1,6 +1,7 @@
 #include "engine/scene.hpp"
 
 #include "core/half.hpp"
+#include "core/log.hpp"
 #include "engine/brdf.hpp"
 #include "engine/decal.hpp"
 #include "engine/detail.hpp"
@@ -60,6 +61,10 @@ namespace colby::engine {
 		constexpr std::uint32_t COVER_CHUNK = 16;
 		constexpr std::uint32_t COVER_COMMAND_SIZE = 20;
 		constexpr std::size_t COVER_PLACEMENT_BYTES = 128;
+		constexpr std::uint32_t STREW_MAPS = CASCADES + LOCAL_TILES;
+		constexpr std::uint32_t STREW_MASKED = 1;
+		constexpr std::uint32_t STREW_UNLIT = 2;
+		constexpr std::uint32_t STREW_UNPAINTED = 4;
 
 		struct CoverReach {
 			std::array<float, 3> center{};
@@ -260,6 +265,66 @@ namespace colby::engine {
 			std::uint8_t level = 0;
 			Blend blend = Blend::Opaque;
 			bool small = false;
+		};
+
+		enum class StrewRefusal : std::uint8_t {
+			Blended,
+			Boned,
+		};
+
+		template <std::size_t N>
+		[[nodiscard]] std::array<std::uint32_t, N> float_bits(const std::array<float, N>& values) {
+			std::array<std::uint32_t, N> out{};
+			for (std::size_t index = 0; index < N; ++index) {
+				out[index] = std::bit_cast<std::uint32_t>(values[index]);
+			}
+			return out;
+		}
+
+		struct StrewBuilt {
+			std::uint32_t revision = 0;
+			std::array<std::uint32_t, 2> digest{};
+			std::uint32_t mesh = 0;
+			std::uint32_t material = 0;
+			std::uint32_t flags = 0;
+			std::array<float, 16> ground{};
+			std::array<float, 4> tint{};
+			std::array<float, 4> surface{};
+
+			/// bit-for-bit, as rust's bytemuck comparison does: NaN bits and zero signs count.
+			[[nodiscard]] bool same(const StrewBuilt& other) const {
+				return revision == other.revision && digest == other.digest && mesh == other.mesh &&
+					   material == other.material && flags == other.flags &&
+					   float_bits(ground) == float_bits(other.ground) && float_bits(tint) == float_bits(other.tint) &&
+					   float_bits(surface) == float_bits(other.surface);
+			}
+			[[nodiscard]] bool masked() const {
+				return (flags & STREW_MASKED) != 0;
+			}
+			[[nodiscard]] bool lit() const {
+				return (flags & STREW_UNLIT) == 0;
+			}
+		};
+		static_assert(sizeof(StrewBuilt) == 120);
+
+		struct StrewHeld {
+			core::abi::EntityId entity = core::abi::EntityId::NONE;
+			StrewBuilt built;
+			VmaBuffer buffer;
+			std::size_t count = 0;
+			std::size_t room = 0;
+			std::optional<StrewRefusal> refused;
+		};
+
+		struct StrewRun {
+			std::size_t slot = 0;
+			std::size_t mesh = 0;
+			std::uint8_t level = 0;
+			std::size_t material = 0;
+			bool masked = false;
+			bool probed = false;
+			std::uint32_t first = 0;
+			std::uint32_t count = 0;
 		};
 
 		struct Ordered {
@@ -598,6 +663,130 @@ namespace colby::engine {
 				out.z = reciprocal.z;
 			}
 			return out;
+		}
+
+		/// one copy a strewing laid, exactly the five fields an entity placement carries.
+		[[nodiscard]] Placement placement_strewn(const core::abi::Transform& placed, const std::array<float, 4>& tint,
+												 const std::array<float, 4>& surface, bool unpainted) {
+			Placement out;
+			const auto model = columns(placed.matrix());
+			std::ranges::copy(model, out.model);
+			std::ranges::copy(tint, out.tint);
+			std::ranges::copy(surface, out.surface);
+			const Vec3 normal = normal_scale(placed.scale);
+			out.normal_scale[0] = normal.x;
+			out.normal_scale[1] = normal.y;
+			out.normal_scale[2] = normal.z;
+			out.skin[2] = unpainted ? 1U : 0U;
+			return out;
+		}
+
+		/// whether a generational entity handle resolves in the harness entity table.
+		[[nodiscard]] bool scene_entity_alive(const SceneDescription& scene, core::abi::EntityId id) {
+			return id.is_some() && id.slot() < scene.entities.size() && scene.entities[id.slot()].id == id;
+		}
+
+		/// rust Entities::parent over the harness table: a dead parent is no parent.
+		[[nodiscard]] core::abi::EntityId scene_parent(const SceneDescription& scene, core::abi::EntityId id) {
+			if (!scene_entity_alive(scene, id)) {
+				return core::abi::EntityId::NONE;
+			}
+			const core::abi::EntityId parent = scene.entities[id.slot()].parent;
+			return scene_entity_alive(scene, parent) ? parent : core::abi::EntityId::NONE;
+		}
+
+		/// rust Entities::shown over the harness table, ancestors included.
+		[[nodiscard]] bool scene_shown(const SceneDescription& scene, core::abi::EntityId id) {
+			if (!scene_entity_alive(scene, id)) {
+				return false;
+			}
+			core::abi::EntityId at = id;
+			for (std::size_t depth = 0; depth < core::abi::MAX_ENTITIES; ++depth) {
+				if (!at.is_some()) {
+					return true;
+				}
+				if (scene_entity_alive(scene, at) && scene.entities[at.slot()].hidden) {
+					return false;
+				}
+				at = scene_parent(scene, at);
+			}
+			return true;
+		}
+
+		/// the hierarchy-composed drawn transform over the harness table.
+		[[nodiscard]] std::optional<core::abi::Transform> scene_render_transform(const SceneDescription& scene,
+																				 core::abi::EntityId id) {
+			if (!scene_entity_alive(scene, id)) {
+				return std::nullopt;
+			}
+			core::abi::Transform placed = scene.entities[id.slot()].transform;
+			core::abi::EntityId above = scene_parent(scene, id);
+			for (std::size_t depth = 0; depth < core::abi::MAX_ENTITIES; ++depth) {
+				if (!scene_entity_alive(scene, above)) {
+					break;
+				}
+				placed = scene.entities[above.slot()].transform.then(placed);
+				above = scene_parent(scene, above);
+			}
+			return placed;
+		}
+
+		/// the transform an ordinary harness entity draws with; unhandled legacy
+		/// rows without ids are roots, while generational rows compose their parents.
+		[[nodiscard]] core::abi::Transform scene_drawn_transform(const SceneDescription& scene, std::size_t index) {
+			const core::abi::EntityId id = scene.entities[index].id;
+			if (id.is_none()) {
+				return scene.entities[index].transform;
+			}
+			return scene_render_transform(scene, id).value_or(scene.entities[index].transform);
+		}
+
+		/// whether an ordinary harness entity is drawn; unhandled legacy rows are roots.
+		[[nodiscard]] bool scene_drawn_shown(const SceneDescription& scene, std::size_t index) {
+			const core::abi::EntityId id = scene.entities[index].id;
+			return id.is_none() ? !scene.entities[index].hidden : scene_shown(scene, id);
+		}
+
+		/// the most a ground transform stretches anything standing on it.
+		[[nodiscard]] float strew_stretch(const Mat4& ground) {
+			return std::max({
+				core::detail::glam_length(Vec3(ground[0])),
+				core::detail::glam_length(Vec3(ground[1])),
+				core::detail::glam_length(Vec3(ground[2])),
+			});
+		}
+
+		/// rust strew::thinned: nearest-point reach fading into an even first-prefix thinning.
+		[[nodiscard]] std::uint32_t strew_thinned(const core::abi::Patch& patch, const Placed& placed, const Vec3& eye,
+												  float reach, float fade) {
+			if (std::isnan(reach) || reach <= 0.0F) {
+				return patch.count;
+			}
+			const float away = detail_lod::distance(detail_box(placed), eye);
+			const float near = reach * (1.0F - std::clamp(fade, 0.0F, 1.0F));
+			if (away <= near) {
+				return patch.count;
+			}
+			if (away >= reach || near >= reach) {
+				return 0;
+			}
+			const double kept = static_cast<double>(patch.count) *
+								static_cast<double>(std::clamp((reach - away) / (reach - near), 0.0F, 1.0F));
+			return std::min(patch.count, static_cast<std::uint32_t>(kept));
+		}
+
+		/// rust strew::pushed: contiguous equal runs become one draw.
+		void strew_push(std::vector<StrewRun>& list, const StrewRun& run) {
+			if (!list.empty()) {
+				StrewRun& last = list.back();
+				if (last.slot == run.slot && last.mesh == run.mesh && last.level == run.level &&
+					last.material == run.material && last.masked == run.masked && last.probed == run.probed &&
+					last.first + last.count == run.first) {
+					last.count += run.count;
+					return;
+				}
+			}
+			list.push_back(run);
 		}
 
 		[[nodiscard]] VkFormat texel_format(Texel texel) {
@@ -1216,6 +1405,10 @@ namespace colby::engine {
 		VkDescriptorSet frame_set = VK_NULL_HANDLE;
 		VkDescriptorSet joints_set = VK_NULL_HANDLE;
 		std::vector<GpuMesh> meshes;
+		std::vector<std::optional<StrewHeld>> strew_held;
+		std::vector<StrewRun> strew_picture;
+		std::array<std::vector<StrewRun>, STREW_MAPS> strew_casts;
+		StrewReadback strew_draw;
 		std::vector<UploadedTexture> textures;
 		std::vector<GpuMaterial> materials;
 		std::vector<decal::Key> decal_keys;
@@ -2265,6 +2458,124 @@ namespace colby::engine {
 			impl.materials[slot] = std::move(uploaded);
 		}
 
+		// strewing buffers: persistent per entity slot, rebuilt only when every
+		// bit of layout, ground transform, material and tint says they must be.
+		for (std::size_t slot = 0; slot < impl.strew_held.size(); ++slot) {
+			const auto& held = impl.strew_held[slot];
+			const auto* layout = scene.strewn.get(slot);
+			if (held && (layout == nullptr || held->entity != layout->entity)) {
+				impl.strew_held[slot].reset();
+			}
+		}
+		if (scene.strew_enabled) {
+			for (const auto& [slot, layout] : scene.strewn.iter()) {
+				if (!scene_entity_alive(scene, layout->entity)) {
+					continue;
+				}
+				const SceneEntity& entity = scene.entities[layout->entity.slot()];
+				const Material* held_material = scene.materials.get(entity.renderable.material);
+				const Material surface = held_material == nullptr ? Material::DEFAULT : *held_material;
+				if (!scene_shown(scene, layout->entity)) {
+					continue;
+				}
+				const core::abi::EntityId parent = scene_parent(scene, layout->entity);
+				const auto ground_transform = scene_render_transform(scene, parent);
+				if (!ground_transform) {
+					continue;
+				}
+
+				const std::size_t mesh_slot = entity.renderable.mesh.slot();
+				const std::size_t material_slot =
+					scene.materials.size() == 0 ?
+						0U :
+						std::min(entity.renderable.material.slot(), scene.materials.size() - 1U);
+				StrewBuilt built;
+				built.revision = layout->revision;
+				built.digest = {
+					static_cast<std::uint32_t>(layout->laid.digest & UINT32_MAX),
+					static_cast<std::uint32_t>(layout->laid.digest >> 32U),
+				};
+				built.mesh = mesh_slot > UINT32_MAX ? UINT32_MAX : static_cast<std::uint32_t>(mesh_slot);
+				built.material = material_slot > UINT32_MAX ? UINT32_MAX : static_cast<std::uint32_t>(material_slot);
+				built.flags = (surface.blend == Blend::Mask ? STREW_MASKED : 0U) | (surface.unlit ? STREW_UNLIT : 0U) |
+							  (!entity.takes_decals ? STREW_UNPAINTED : 0U);
+				built.ground = columns(ground_transform->matrix());
+				const Vec3 tint = entity.renderable.color * surface.base_color;
+				built.tint = {tint.x, tint.y, tint.z, surface.opacity};
+				built.surface = {surface.metallic, surface.roughness, surface.uv_scale.x, surface.uv_scale.y};
+				const bool boned = mesh_slot < impl.meshes.size() && impl.meshes[mesh_slot].skinned();
+				std::optional<StrewRefusal> refused;
+				if (boned) {
+					refused = StrewRefusal::Boned;
+				} else if (surface.blend == Blend::Alpha) {
+					refused = StrewRefusal::Blended;
+				}
+
+				if (slot >= impl.strew_held.size()) {
+					impl.strew_held.resize(slot + 1U);
+				}
+				const StrewHeld* had = impl.strew_held[slot] ? &*impl.strew_held[slot] : nullptr;
+				if (refused && (had == nullptr || had->refused != refused)) {
+					COLBY_WARN(*refused == StrewRefusal::Boned ?
+								   "a strewing whose mesh has bones draws nothing: every copy would be bent by the one "
+								   "pose the entity names" :
+								   "a strewing whose material is blended draws nothing: the blended half of a frame is "
+								   "sorted one entity at a time",
+							   core::field("entity", slot));
+				}
+				if (had != nullptr && had->entity == layout->entity && had->built.same(built) &&
+					had->refused == refused) {
+					continue;
+				}
+
+				const std::size_t copies = refused ? 0U : layout->laid.pieces.size();
+				const bool reuse = had != nullptr && had->room >= copies;
+				const std::size_t room = reuse ? had->room : std::max<std::size_t>(copies, 1U);
+				VmaBuffer buffer;
+				if (reuse) {
+					buffer = std::move(impl.strew_held[slot]->buffer);
+				} else {
+					const std::size_t bytes = room * sizeof(Placement);
+					auto created = vma_detail::buffer(allocator, nullptr, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+													  "creating a strewn placements buffer");
+					if (!created) {
+						return std::unexpected(created.error());
+					}
+					buffer = std::move(*created);
+				}
+
+				if (!refused && !layout->laid.pieces.empty()) {
+					std::vector<Placement> building;
+					building.reserve(copies);
+					for (const core::abi::Piece& piece : layout->laid.pieces) {
+						const core::abi::Transform placed =
+							ground_transform->then(piece.transform(layout->key.local.scale));
+						std::array<float, 4> shaded = built.tint;
+						shaded[0] *= piece.shade;
+						shaded[1] *= piece.shade;
+						shaded[2] *= piece.shade;
+						building.push_back(
+							placement_strewn(placed, shaded, built.surface, (built.flags & STREW_UNPAINTED) != 0));
+					}
+					if (auto written =
+							write_host_buffer(allocator, buffer, building.data(), building.size() * sizeof(Placement),
+											  "writing a strewn placements buffer");
+						!written) {
+						return std::unexpected(written.error());
+					}
+				}
+
+				impl.strew_held[slot] = StrewHeld{
+					.entity = layout->entity,
+					.built = built,
+					.buffer = std::move(buffer),
+					.count = copies,
+					.room = room,
+					.refused = refused,
+				};
+			}
+		}
+
 		// the frame uniform, taken from the same camera the culling uses.
 		Globals globals;
 		const float aspect = static_cast<float>(impl.width) / static_cast<float>(impl.height);
@@ -2305,6 +2616,8 @@ namespace colby::engine {
 		}
 
 		const Frustum view = frustum_of(projection);
+		std::array<Frustum, CASCADES> cascade_volumes{};
+		std::array<Frustum, LOCAL_TILES> lamp_volumes{};
 		std::vector<Shining> shining;
 		shining.reserve(scene.entities.size());
 		for (const SceneEntity& entity : scene.entities) {
@@ -2376,6 +2689,7 @@ namespace colby::engine {
 					std::ranges::copy(local.place, globals.lamp_tiles[tile].place);
 					const auto matrix_columns = columns(matrix);
 					std::ranges::copy(matrix_columns, globals.lamp_views[tile]);
+					lamp_volumes[tile] = frustum_of(matrix);
 				}
 			}
 			lamp_maps = slots.used();
@@ -2397,6 +2711,7 @@ namespace colby::engine {
 				std::ranges::copy(cascade_columns, globals.light_view_projection[slice]);
 				globals.splits[slice] = cascades.splits[slice];
 				globals.cascade_texels[slice] = cascades.texels[slice];
+				cascade_volumes[slice] = frustum_of(cascades.matrices[slice]);
 			}
 			const auto tiles = shadow::cascade_tiles();
 			for (std::size_t slice = 0; slice < shadow::CASCADES; ++slice) {
@@ -2579,13 +2894,140 @@ namespace colby::engine {
 			return detail_lod::level_byte(detail_eye.level(detail_box(placed), size, mesh.errors));
 		};
 
+		// the patch-level strewing draw lists. first/count are indices inside the
+		// per-strewing buffer, never inside the frame's entity placement buffer.
+		impl.strew_picture.clear();
+		for (auto& runs : impl.strew_casts) {
+			runs.clear();
+		}
+		impl.strew_draw = {};
+		for (const auto& [slot, layout] : scene.strewn.iter()) {
+			impl.strew_draw.pieces += static_cast<std::uint32_t>(layout->laid.pieces.size());
+			impl.strew_draw.patches += static_cast<std::uint32_t>(layout->laid.patches.size());
+		}
+		if (scene.strew_enabled) {
+			for (const auto& [slot, layout] : scene.strewn.iter()) {
+				if (!scene_shown(scene, layout->entity) || slot >= impl.strew_held.size() || !impl.strew_held[slot]) {
+					continue;
+				}
+				const StrewHeld& drawing = *impl.strew_held[slot];
+				if (drawing.count == 0) {
+					continue;
+				}
+				const std::size_t mesh_slot = drawing.built.mesh;
+				if (mesh_slot == 0 || mesh_slot >= scene.meshes.size() || mesh_slot >= impl.meshes.size()) {
+					continue;
+				}
+				const GpuMesh& mesh = impl.meshes[mesh_slot];
+				if (mesh.index_count == 0) {
+					continue;
+				}
+				const core::abi::Strewing rule = layout->key.rule.sane();
+				const Mat4 ground = matrix_from_columns(drawing.built.ground.data());
+				const float stretch = strew_stretch(ground);
+				for (const core::abi::Patch& patch : layout->laid.patches) {
+					const Vec3 low(patch.low[0], patch.low[1], patch.low[2]);
+					const Vec3 high(patch.high[0], patch.high[1], patch.high[2]);
+					const Vec3 center = (low + high) * 0.5F;
+					const Vec3 half = (high - low) * 0.5F;
+					const Placed placed = placed_of(center, half, ground);
+					const detail_lod::PlacedBox boxed = detail_box(placed);
+					const std::uint32_t count =
+						strew_thinned(patch, placed, scene.camera.position, rule.reach, rule.fade);
+					if (count == 0) {
+						continue;
+					}
+					const std::uint8_t level =
+						detail_lod::level_byte(detail_eye.level(boxed, patch.largest * stretch, mesh.errors));
+					const StrewRun run{
+						.slot = slot,
+						.mesh = mesh_slot,
+						.level = level,
+						.material = drawing.built.material,
+						.masked = drawing.built.masked(),
+						.probed = false,
+						.first = patch.first,
+						.count = count,
+					};
+					if (frustum_holds(view, placed)) {
+						strew_push(impl.strew_picture, run);
+					}
+					if (!rule.throws_shadows()) {
+						continue;
+					}
+					for (std::uint32_t map = 0; map < STREW_MAPS; ++map) {
+						bool sees = false;
+						if (map < shadow::CASCADES) {
+							sees = scene.shadows && frustum_holds(cascade_volumes[map], placed);
+						} else {
+							const std::uint32_t tile = map - shadow::CASCADES;
+							sees = scene.shadows && tile < lamp_maps && tile < LOCAL_TILES &&
+								   frustum_holds(lamp_volumes[tile], placed);
+						}
+						if (sees) {
+							strew_push(impl.strew_casts[map], run);
+						}
+					}
+				}
+			}
+		}
+		impl.strew_draw.drawn = static_cast<std::uint32_t>(impl.strew_picture.size());
+		impl.strew_draw.cast = 0;
+		for (const StrewRun& run : impl.strew_picture) {
+			impl.strew_draw.runs.push_back(StrewRunReadback{
+				.slot = static_cast<std::uint32_t>(run.slot),
+				.mesh = static_cast<std::uint32_t>(run.mesh),
+				.material = static_cast<std::uint32_t>(run.material),
+				.first = run.first,
+				.count = run.count,
+				.level = run.level,
+				.masked = run.masked,
+				.probed = run.probed,
+			});
+		}
+		for (std::uint32_t map = 0; map < STREW_MAPS; ++map) {
+			impl.strew_draw.cast += static_cast<std::uint32_t>(impl.strew_casts[map].size());
+			for (const StrewRun& run : impl.strew_casts[map]) {
+				impl.strew_draw.shadow_runs.push_back(StrewRunReadback{
+					.slot = static_cast<std::uint32_t>(run.slot),
+					.map = map,
+					.mesh = static_cast<std::uint32_t>(run.mesh),
+					.material = static_cast<std::uint32_t>(run.material),
+					.first = run.first,
+					.count = run.count,
+					.level = run.level,
+					.masked = run.masked,
+					.probed = run.probed,
+				});
+			}
+		}
+		for (std::size_t slot = 0; slot < impl.strew_held.size(); ++slot) {
+			if (!impl.strew_held[slot]) {
+				continue;
+			}
+			const StrewHeld& held = *impl.strew_held[slot];
+			std::uint32_t refusal_code = 0;
+			if (held.refused) {
+				refusal_code = *held.refused == StrewRefusal::Blended ? 1U : 2U;
+			}
+			impl.strew_draw.buffers.push_back(StrewBufferReadback{
+				.slot = static_cast<std::uint32_t>(slot),
+				.copies = static_cast<std::uint32_t>(held.count),
+				.room = static_cast<std::uint32_t>(held.room),
+				.revision = held.built.revision,
+				.digest_low = held.built.digest[0],
+				.digest_high = held.built.digest[1],
+				.refused = refusal_code,
+			});
+		}
+
 		// cull, flatten and batch in the sorted-key order of the rust scene.
 		std::vector<Placement> staged;
 		std::vector<Placed> staged_boxes;
 		std::vector<Ordered> order;
 		for (std::size_t index = 0; index < scene.entities.size(); ++index) {
 			const SceneEntity& entity = scene.entities[index];
-			if (entity.hidden) {
+			if (!scene_drawn_shown(scene, index) || entity.strewing.does_strew()) {
 				continue;
 			}
 			const std::size_t mesh_slot = entity.renderable.mesh.slot();
@@ -2603,7 +3045,8 @@ namespace colby::engine {
 			if (material_slot >= impl.materials.size() || impl.materials[material_slot].set == VK_NULL_HANDLE) {
 				continue;
 			}
-			const Mat4 model = entity.transform.matrix();
+			const core::abi::Transform drawn_transform = scene_drawn_transform(scene, index);
+			const Mat4 model = drawn_transform.matrix();
 			const auto joint_run = joints.take(poses, skeletons, entity.renderable.pose, scene.pose_interpolation);
 			Placed placed = placed_of(mesh.bounds_center, mesh.bounds_half, model);
 			if (mesh.skinned() && joint_run[1] != 0) {
@@ -2617,7 +3060,7 @@ namespace colby::engine {
 			const Material* material = scene.materials.get(entity.renderable.material);
 			const Material surface = material == nullptr ? Material::DEFAULT : *material;
 			const auto at = static_cast<std::uint32_t>(staged.size());
-			const Vec3 normal = normal_scale(entity.transform.scale);
+			const Vec3 normal = normal_scale(drawn_transform.scale);
 			const Vec3 tint = entity.renderable.color * surface.base_color;
 			Placement placement;
 			const auto model_columns = columns(model);
@@ -2638,7 +3081,7 @@ namespace colby::engine {
 			placement.skin[2] = entity.takes_decals ? 0U : 1U;
 			staged.push_back(placement);
 			staged_boxes.push_back(placed);
-			const auto level = static_cast<std::uint32_t>(level_for(mesh, placed, entity.transform));
+			const auto level = static_cast<std::uint32_t>(level_for(mesh, placed, drawn_transform));
 			const bool alpha = surface.blend == Blend::Alpha;
 			const float towards = core::detail::glam_dot(placed.center - scene.camera.position, forward);
 			order.push_back(Ordered{
@@ -3324,6 +3767,60 @@ namespace colby::engine {
 			texture->pending = false;
 		}
 
+		/// one joined list of copies, each out of its strewing's own vertex
+		/// buffer. kind 0 is the color pass, kind 1 the depth prepass and kind 2
+		/// a shadow map (with `local` choosing the lamp pipelines).
+		const auto draw_strewn = [&](const std::vector<StrewRun>& runs, std::uint32_t kind, bool local) {
+			VkPipeline bound_pipeline = VK_NULL_HANDLE;
+			std::size_t bound_slot = SIZE_MAX;
+			for (const StrewRun& run : runs) {
+				if (run.mesh >= impl.meshes.size() || run.material >= impl.materials.size() ||
+					run.slot >= impl.strew_held.size() || !impl.strew_held[run.slot]) {
+					continue;
+				}
+				const GpuMesh& mesh = impl.meshes[run.mesh];
+				const GpuMaterial& material = impl.materials[run.material];
+				VkPipeline pipeline = VK_NULL_HANDLE;
+				if (kind == 0) {
+					pipeline = run.masked ? impl.masked_pipeline.get() : impl.opaque_pipeline.get();
+				} else if (kind == 1) {
+					pipeline = run.masked ? impl.prepass_masked_pipeline.get() : impl.prepass_opaque_pipeline.get();
+				} else {
+					pipeline = impl.maps->casting(local, run.masked, false);
+				}
+				if (pipeline == VK_NULL_HANDLE) {
+					continue;
+				}
+				if (pipeline != bound_pipeline) {
+					vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+					bound_pipeline = pipeline;
+				}
+				VkPipelineLayout layout = kind == 2 ? impl.maps->pipeline_layout() : impl.pipeline_layout.get();
+				const std::uint32_t material_group = kind == 2 ? 2U : 1U;
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, material_group, 1,
+										&material.set, 0, nullptr);
+				const VkDeviceSize zero = 0;
+				VkBuffer vertices = mesh.vertices.get();
+				vkCmdBindVertexBuffers(impl.command, 0, 1, &vertices, &zero);
+				if (bound_slot != run.slot) {
+					VkBuffer copies = impl.strew_held[run.slot]->buffer.get();
+					vkCmdBindVertexBuffers(impl.command, 1, 1, &copies, &zero);
+					bound_slot = run.slot;
+				}
+				VkBuffer paint = mesh.paint.get() != VK_NULL_HANDLE ? mesh.paint.get() : impl.plain_buffer.get();
+				vkCmdBindVertexBuffers(impl.command, 2, 1, &paint, &zero);
+				vkCmdBindIndexBuffer(impl.command, mesh.indices.get(), 0, VK_INDEX_TYPE_UINT32);
+				std::uint32_t first_index = 0;
+				std::uint32_t index_count = mesh.index_count;
+				if (run.level > 0 && static_cast<std::size_t>(run.level - 1) < mesh.levels.size()) {
+					const LevelRun& level_run = mesh.levels[run.level - 1];
+					first_index = level_run.first;
+					index_count = level_run.count;
+				}
+				vkCmdDrawIndexed(impl.command, index_count, run.count, first_index, 0, run.first);
+			}
+		};
+
 		if (scene.shadows) {
 			impl.maps->record_depth_transition(impl.command);
 
@@ -3403,6 +3900,7 @@ namespace colby::engine {
 				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.maps->pipeline_layout(), 1,
 										1, &impl.joints_set, 0, nullptr);
 				draw_casters(false);
+				draw_strewn(impl.strew_casts[cascade], 2, false);
 				vkCmdEndRendering(impl.command);
 			}
 
@@ -3448,6 +3946,7 @@ namespace colby::engine {
 					vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.maps->pipeline_layout(),
 											0, 1, &matrix_set, 0, nullptr);
 					draw_casters(true);
+					draw_strewn(impl.strew_casts[shadow::CASCADES + tile], 2, true);
 				}
 				vkCmdEndRendering(impl.command);
 			}
@@ -3582,6 +4081,7 @@ namespace colby::engine {
 
 			begin_prepass(VK_ATTACHMENT_LOAD_OP_CLEAR);
 			draw_batch_list(batches, 0, false, 0, prepass_pipeline_of);
+			draw_strewn(impl.strew_picture, 1, false);
 			vkCmdEndRendering(impl.command);
 
 			if (cover_asked) {
@@ -3856,6 +4356,12 @@ namespace colby::engine {
 			vkCmdBindVertexBuffers(impl.command, 1, 1, &instance_buffer, &zero);
 		}
 		draw_batch_list(batches, -1, impl.cover_indirect, 0, main_pipeline_of);
+		draw_strewn(impl.strew_picture, 0, false);
+		if (instances.get() != VK_NULL_HANDLE) {
+			const VkDeviceSize zero = 0;
+			VkBuffer instance_buffer = instances.get();
+			vkCmdBindVertexBuffers(impl.command, 1, 1, &instance_buffer, &zero);
+		}
 		draw_batch_list(blended, -1, impl.cover_indirect, batches.size(), main_pipeline_of);
 		vkCmdEndRendering(impl.command);
 
@@ -4039,6 +4545,10 @@ namespace colby::engine {
 		}
 		out.reaches = std::move(*reaches);
 		return out;
+	}
+
+	StrewReadback SceneRenderer::strew_readback() const {
+		return impl_->strew_draw;
 	}
 
 	core::Result<std::vector<Mat4>> SceneRenderer::joints_readback() const {

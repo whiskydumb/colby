@@ -1,6 +1,8 @@
 #include "engine/scene_capture.hpp"
 #include "engine/decal.hpp"
 
+#include "core/abi/terrain.hpp"
+
 #include "engine/gpu.hpp"
 #include "engine/vma_raii.hpp"
 #include "engine/vulkan_util.hpp"
@@ -623,6 +625,117 @@ namespace colby::engine {
 		return scene;
 	}
 
+	SceneDescription strew_scene_description() {
+		SceneDescription scene;
+		scene.shadows = true;
+		scene.occlusion = true;
+		scene.occlusion_strength = 1.0F;
+		scene.reflections = false;
+		scene.cover = true;
+		scene.detail_threshold = 1.0F;
+		scene.camera.position = Vec3(0.0F, 8.0F, 22.0F);
+		scene.camera.target = Vec3(0.0F, 0.0F, -2.0F);
+		scene.camera.up = Vec3(0.0F, 1.0F, 0.0F);
+		scene.camera.fov_y = 0.85F;
+		scene.light = Vec3(-0.45F, -1.0F, -0.25F);
+		scene.ambient = Vec3(0.30F);
+		scene.clear = Vec3(0.025F, 0.03F, 0.045F);
+
+		core::abi::Terrain ground_shape = core::abi::Terrain::of(17);
+		ground_shape.size = 32.0F;
+		ground_shape.height = 1.2F;
+		ground_shape.side = 33;
+		ground_shape.frequency = 2.5F;
+		ground_shape.octaves = 3;
+		ground_shape.roughness = 0.55F;
+		ground_shape.tiling = 4.0F;
+		const MeshData ground_data = ground_shape.build();
+		Material ground_material = Material::DEFAULT;
+		ground_material.base_color = Vec3(0.23F, 0.32F, 0.18F);
+		ground_material.roughness = 0.92F;
+		const MaterialId ground_id = scene.materials.insert("test/strew_ground", ground_material);
+		const MeshId ground_mesh = scene.meshes.insert("test/strew_ground", ground_data);
+
+		MeshData copies = core::abi::cube();
+		copies.levels.clear();
+		copies.levels.push_back(core::abi::Level{.indices = {24, 25, 26, 24, 26, 27}, .error = 0.012F});
+		copies.levels.push_back(core::abi::Level{.indices = {24, 25, 26}, .error = 0.025F});
+		const MeshId copy_mesh = scene.meshes.insert("test/strew_cube", copies);
+		Material grass_material = Material::DEFAULT;
+		grass_material.base_color = Vec3(0.12F, 0.72F, 0.16F);
+		grass_material.roughness = 0.78F;
+		const MaterialId grass = scene.materials.insert("test/strew_grass", grass_material);
+		Material cutout_material = Material::DEFAULT;
+		cutout_material.blend = Blend::Mask;
+		cutout_material.base_color = Vec3(0.95F, 0.55F, 0.12F);
+		cutout_material.roughness = 0.66F;
+		cutout_material.albedo = scene.textures.insert("test/strew_cutout", cutout_texture());
+		const MaterialId cutout = scene.materials.insert("test/strew_masked", cutout_material);
+		Material glass_material = Material::DEFAULT;
+		glass_material.blend = Blend::Alpha;
+		glass_material.opacity = 0.55F;
+		const MaterialId glass = scene.materials.insert("test/strew_glass", glass_material);
+
+		const auto push = [&](core::abi::Renderable renderable, const Transform& transform, core::abi::EntityId parent,
+							  const core::abi::Strewing& strewing) {
+			const auto index = static_cast<std::uint32_t>(scene.entities.size());
+			scene.entities.push_back(SceneEntity{
+				.renderable = renderable,
+				.transform = transform,
+				.id = core::abi::EntityId::at(index, 1),
+				.parent = parent,
+				.strewing = strewing,
+			});
+			return scene.entities.back().id;
+		};
+		Transform ground_transform = Transform::IDENTITY;
+		ground_transform.position = Vec3(1.0F, -0.5F, 2.0F);
+		ground_transform.rotation = rotation_y(0.35F);
+		ground_transform.scale = Vec3(1.2F);
+		const core::abi::EntityId ground = push(core::abi::Renderable::of(ground_mesh, ground_id, Vec3(1.0F)),
+												ground_transform, core::abi::EntityId::NONE, core::abi::Strewing::NONE);
+		const auto lay = [&](std::int32_t seed, float density, float reach, const MaterialId material,
+							 const Vec3& tint) {
+			core::abi::Strewing rule = core::abi::Strewing::NONE;
+			rule.strews = 1;
+			rule.seed = seed;
+			rule.density = density;
+			rule.size = {0.28F, 0.52F};
+			rule.align = 0.45F;
+			rule.tilt = 8.0F;
+			rule.shade = 0.35F;
+			rule.reach = reach;
+			rule.fade = 0.5F;
+			rule.shadows = 1;
+			const Transform local = Transform::IDENTITY;
+			const core::abi::EntityId id =
+				push(core::abi::Renderable::of(copy_mesh, material, tint), local, ground, rule);
+			const auto* ground_entry = scene.meshes.get(ground_mesh);
+			const auto* copy_entry = scene.meshes.get(copy_mesh);
+			const std::uint32_t ground_revision = ground_entry == nullptr ? 0U : ground_entry->revision();
+			const std::uint32_t copy_revision = copy_entry == nullptr ? 0U : copy_entry->revision();
+			core::abi::Laid laid = core::abi::lay_out(ground_data, rule, local, copies.bounds(), nullptr);
+			scene.strewn.put(id.slot(), core::abi::Layout{
+											.entity = id,
+											.key =
+												{
+													.rule = rule,
+													.ground = {ground_mesh, ground_revision},
+													.mesh = {copy_mesh, copy_revision},
+													.local = local,
+													.mask = 0,
+												},
+											.laid = std::move(laid),
+											.solid = MeshId::NONE,
+											.revision = 0,
+										});
+		};
+		lay(11, 0.25F, 38.0F, grass, Vec3(0.9F, 1.0F, 0.8F));
+		lay(23, 0.11F, 34.0F, cutout, Vec3(1.0F, 0.9F, 0.7F));
+		lay(37, 0.08F, 30.0F, glass, Vec3(1.0F));
+		return scene;
+	}
+
 	SceneDescription cover_scene_description() {
 		SceneDescription scene;
 		scene.cover = true;
@@ -777,6 +890,10 @@ namespace colby::engine {
 
 	core::Result<CoverReadback> SceneCapture::cover_readback() const {
 		return impl_->scene->cover_readback();
+	}
+
+	StrewReadback SceneCapture::strew_readback() const {
+		return impl_->scene->strew_readback();
 	}
 
 	core::Result<CapturedImage> SceneCapture::render(const SceneDescription& scene, const PostSettings& settings,

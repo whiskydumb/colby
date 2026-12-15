@@ -19,11 +19,13 @@ use std::{fmt::Write as _, path::Path, process::ExitCode};
 
 use colby_core::{
 	abi::{
-		Decal, Light, LightKind, Material, MeshData, MeshId, Pose, Renderable, SkinVertex, Texel,
-		TextureData, Transform, World,
+		Decal, Light, LightKind, Material, MeshData, MeshId, Pose, Renderable, STREWING, SkinVertex,
+		Strewing, Terrain, Texel, TextureData, Transform, World,
 		cvar::Value,
 		material::{Blend, MaterialId},
 		mesh,
+		registry::Entry,
+		strew::{Key, Layout, lay_out},
 		post::ToneMap,
 		skeleton::{Bone, SkeletonData},
 	},
@@ -1750,6 +1752,230 @@ fn write_detail(gpu: &Gpu) -> Result<(), String> {
 	Ok(())
 }
 
+/// Noisy rotated ground carrying two real strewings and one alpha-blended
+/// refusal, laid through the core laying itself rather than hand-placed.
+fn strew_world() -> World {
+	let mut world = World::new();
+	test_flags(&mut world, "true", "1", "0");
+	assert!(world.cvars.set("r.cover", "true"));
+	world.camera.position = Vec3::new(0.0, 8.0, 22.0);
+	world.camera.target = Vec3::new(0.0, 0.0, -2.0);
+	world.camera.up = Vec3::Y;
+	world.camera.fov_y = 0.85;
+	world.light = Vec3::new(-0.45, -1.0, -0.25);
+	world.ambient = Vec3::splat(0.30);
+	world.clear = Vec3::new(0.025, 0.03, 0.045);
+
+	let ground_data = Terrain {
+		size: 32.0,
+		height: 1.2,
+		side: 33,
+		frequency: 2.5,
+		octaves: 3,
+		roughness: 0.55,
+		tiling: 4.0,
+		..Terrain::of(17)
+	}
+	.build();
+	let ground_material = world.materials.insert(
+		"test/strew_ground",
+		Material {
+			base_color: Vec3::new(0.23, 0.32, 0.18),
+			roughness: 0.92,
+			..Material::DEFAULT
+		},
+	);
+	let ground_mesh = world
+		.meshes
+		.insert("test/strew_ground", ground_data.clone());
+
+	let mut copies = mesh::cube();
+	copies.levels = vec![
+		mesh::Level {
+			indices: vec![24, 25, 26, 24, 26, 27],
+			error: 0.012,
+		},
+		mesh::Level { indices: vec![24, 25, 26], error: 0.025 },
+	];
+	let copy_mesh = world
+		.meshes
+		.insert("test/strew_cube", copies.clone());
+	let grass = world.materials.insert(
+		"test/strew_grass",
+		Material {
+			base_color: Vec3::new(0.12, 0.72, 0.16),
+			roughness: 0.78,
+			..Material::DEFAULT
+		},
+	);
+	let cutout_picture = world
+		.textures
+		.insert("test/strew_cutout", cutout_texture());
+	let cutout = world.materials.insert(
+		"test/strew_masked",
+		Material {
+			blend: Blend::Mask,
+			base_color: Vec3::new(0.95, 0.55, 0.12),
+			roughness: 0.66,
+			albedo: cutout_picture,
+			..Material::DEFAULT
+		},
+	);
+	let glass = world.materials.insert(
+		"test/strew_glass",
+		Material {
+			blend: Blend::Alpha,
+			opacity: 0.55,
+			..Material::DEFAULT
+		},
+	);
+
+	let floor = world.entities.spawn_at(Transform {
+		position: Vec3::new(1.0, -0.5, 2.0),
+		rotation: Quat::from_rotation_y(0.35),
+		scale: Vec3::splat(1.2),
+	});
+	world
+		.entities
+		.set_renderable(floor, Renderable::of(ground_mesh, ground_material, Vec3::ONE));
+
+	let lay = |world: &mut World,
+	           seed: i32,
+	           density: f32,
+	           reach: f32,
+	           material: MaterialId,
+	           tint: Vec3| {
+		let rule = Strewing {
+			strews: 1,
+			seed,
+			density,
+			size: [0.28, 0.52],
+			align: 0.45,
+			tilt: 8.0,
+			shade: 0.35,
+			reach,
+			fade: 0.5,
+			shadows: 1,
+			..Strewing::NONE
+		};
+		let local = Transform::IDENTITY;
+		let strewn = world.entities.spawn_at(local);
+		world
+			.entities
+			.set_renderable(strewn, Renderable::of(copy_mesh, material, tint));
+		assert!(world.entities.set_parent(strewn, floor));
+		if let Some(held) = world.entities.record_mut(&STREWING, strewn) {
+			*held = rule;
+		}
+		let revision = |mesh| world.meshes.get(mesh).map_or(0, Entry::revision);
+		let laid = lay_out(&ground_data, &rule, &local, copies.bounds(), None);
+		world.strewn.put(
+			strewn.slot(),
+			Layout {
+				entity: strewn,
+				key: Key {
+					rule,
+					ground: (ground_mesh, revision(ground_mesh)),
+					mesh: (copy_mesh, revision(copy_mesh)),
+					local,
+					mask: 0,
+				},
+				laid,
+				solid: MeshId::NONE,
+				revision: 0,
+			},
+		);
+	};
+	lay(&mut world, 11, 0.25, 38.0, grass, Vec3::new(0.9, 1.0, 0.8));
+	lay(&mut world, 23, 0.11, 34.0, cutout, Vec3::new(1.0, 0.9, 0.7));
+	lay(&mut world, 37, 0.08, 30.0, glass, Vec3::ONE);
+	world
+}
+
+fn write_strew(gpu: &Gpu) -> Result<(), String> {
+	let mut world = strew_world();
+	let pieces = world.strewn.pieces();
+	let patches: usize = world
+		.strewn
+		.iter()
+		.map(|(_, layout)| layout.laid.patches.len())
+		.sum();
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the strew capture does not open: {error}"))?;
+	let image = capture
+		.shoot(&mut world)
+		.map_err(|error| format!("the strew picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_strew.png")))
+		.map_err(|error| format!("the strew picture is not written: {error}"))?;
+	capture.scene_mut().settle();
+	let scene = capture.scene_mut();
+	let runs = scene.strew_run_values();
+	let buffers = scene.strew_buffer_values();
+	let (width, height) = SIZE;
+	let mut text = format!(
+		"scene_strew_numeric version 1\nsize {width} {height}\npieces {pieces} patches {patches}\n"
+	);
+	let picture_runs = runs.first().copied().unwrap_or(0) as usize;
+	writeln!(text, "runs {picture_runs}").expect("a string writes itself");
+	for index in 0..picture_runs {
+		let at = 1 + index * 9;
+		writeln!(
+			text,
+			"run {index} slot {} mesh {} material {} level {} first {} count {} masked {} probed {}",
+			runs[at],
+			runs[at + 2],
+			runs[at + 3],
+			runs[at + 4],
+			runs[at + 5],
+			runs[at + 6],
+			runs[at + 7],
+			runs[at + 8]
+		)
+		.expect("a string writes itself");
+	}
+	let shadow_at = 1 + picture_runs * 9;
+	let shadow_runs = runs.get(shadow_at).copied().unwrap_or(0) as usize;
+	writeln!(text, "shadow_runs {shadow_runs}").expect("a string writes itself");
+	for index in 0..shadow_runs {
+		let at = shadow_at + 1 + index * 9;
+		writeln!(
+			text,
+			"shadow {index} map {} slot {} mesh {} material {} level {} first {} count {} masked {} probed {}",
+			runs[at + 1],
+			runs[at],
+			runs[at + 2],
+			runs[at + 3],
+			runs[at + 4],
+			runs[at + 5],
+			runs[at + 6],
+			runs[at + 7],
+			runs[at + 8]
+		)
+		.expect("a string writes itself");
+	}
+	writeln!(text, "buffers {}", buffers.len() / 7).expect("a string writes itself");
+	for index in 0..buffers.len() / 7 {
+		let at = index * 7;
+		writeln!(
+			text,
+			"buffer slot {} copies {} room {} revision {} digest_low {} digest_high {} refused {}",
+			buffers[at],
+			buffers[at + 1],
+			buffers[at + 2],
+			buffers[at + 3],
+			buffers[at + 4],
+			buffers[at + 5],
+			buffers[at + 6]
+		)
+		.expect("a string writes itself");
+	}
+	std::fs::write(format!("{GOLDEN_DIR}/scene_strew.txt"), text)
+		.map_err(|error| format!("the strew numbers write themselves: {error}"))?;
+	println!("wrote {GOLDEN_DIR}/scene_strew.png and scene_strew.txt");
+	Ok(())
+}
+
 /// The materials and geometry golden, cold.
 fn write_pbr(gpu: &Gpu) -> Result<(), String> {
 	let (mut world, ids) = golden_world();
@@ -2001,6 +2227,9 @@ fn run() -> Result<(), String> {
 	}
 	if std::env::args().any(|argument| argument == "--cover") {
 		return write_cover(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--strew") {
+		return write_strew(&gpu);
 	}
 	write_pbr(&gpu)?;
 	write_shadows(&gpu)?;

@@ -52,6 +52,9 @@ namespace colby::engine {
 	/// a covering box, one hidden and one visible small box, and one alpha pane.
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription cover_scene_description();
 
+	/// noisy ground carrying two real strewings and one alpha-blended refusal.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription strew_scene_description();
+
 	/// a synchronous one-frame renderer of the whole hdr pipeline.
 	class COLBY_ENGINE_API SceneCapture {
 	public:
@@ -101,6 +104,9 @@ namespace colby::engine {
 
 		/// the integer outputs of the last frame's gpu cover pass, for verification harnesses only.
 		[[nodiscard]] core::Result<CoverReadback> cover_readback() const;
+
+		/// the integer strewing state of the last frame, for verification harnesses only.
+		[[nodiscard]] StrewReadback strew_readback() const;
 
 		struct Impl;
 
