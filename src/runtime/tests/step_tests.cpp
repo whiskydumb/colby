@@ -8,6 +8,8 @@
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace colby::runtime::step {
 
@@ -196,6 +198,61 @@ namespace colby::runtime::step {
 			++drained;
 		}
 		CHECK(drained == MAX_STEP);
+	}
+
+	TEST_CASE("terrain_strew_and_sparks_are_driven_in_the_rust_step_order") {
+		Wired wired;
+		core::abi::World& world = wired.world;
+		core::abi::Input input;
+		std::vector<std::string> order;
+		Slots slots;
+		slots.interface_update = [&](core::abi::World&) {
+			order.emplace_back("interface");
+		};
+		slots.terrain_sync = [&](core::abi::World&) {
+			order.emplace_back("terrain");
+		};
+		slots.strew_sync = [&](core::abi::World&) {
+			order.emplace_back("strew");
+		};
+		slots.nav_sync = [&](core::abi::World&) {
+			order.emplace_back("nav");
+		};
+		slots.net_arrive = [&](core::abi::World&) {
+			order.emplace_back("net");
+		};
+		slots.sparks_step = [&](core::abi::World&) {
+			order.emplace_back("sparks");
+		};
+		slots.game_update = [&](core::abi::World&) {
+			order.emplace_back("game");
+		};
+
+		run(world, slots, *wired.simulation, input, core::RATE_DEFAULT, core::STEP_SECONDS, false);
+		CHECK(order == std::vector<std::string>{"interface", "terrain", "strew", "nav", "net", "sparks", "game"});
+
+		order.clear();
+		run(world, slots, *wired.simulation, input, core::RATE_DEFAULT, core::STEP_SECONDS * 2.0F, true);
+		CHECK(order == std::vector<std::string>{"interface", "terrain", "strew", "nav"});
+	}
+
+	TEST_CASE("sparks_see_the_physics_writeback_before_gameplay") {
+		Wired wired;
+		core::abi::World& world = wired.world;
+		const core::abi::EntityId entity =
+			world.entities.spawn_at(core::abi::Transform::at(core::Vec3(0.0F, 4.0F, 0.0F)));
+		const core::abi::BodyId body = world.attach_body(entity, core::abi::BodyKind::Dynamic, core::abi::Shape::UNIT);
+		REQUIRE(body.is_some());
+		bool sparks_saw_writeback = false;
+		Slots slots;
+		slots.sparks_step = [&](core::abi::World& stepped) {
+			const auto placed = stepped.entities.placed(entity);
+			sparks_saw_writeback = placed.has_value() && placed->position.y < 4.0F;
+		};
+
+		core::abi::Input input;
+		run(world, slots, *wired.simulation, input, core::RATE_DEFAULT, core::STEP_SECONDS, false);
+		CHECK(sparks_saw_writeback);
 	}
 
 	TEST_CASE("two_runs_of_the_same_script_have_the_same_digest") {

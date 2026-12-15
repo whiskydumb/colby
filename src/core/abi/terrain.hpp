@@ -7,6 +7,8 @@
 // semantic core and are exact.
 
 #include "core/abi/field.hpp"
+#include "core/abi/mesh.hpp"
+#include "core/unwrap.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,8 +39,11 @@ namespace colby::core::abi {
 		inline constexpr float SAMPLE_SPAN = 16777216.0F;
 
 		[[nodiscard]] inline std::uint64_t terrain_whole(float value) {
-			const float clamped = std::clamp(value, -1.0e9F, 1.0e9F);
-			return std::bit_cast<std::uint64_t>(static_cast<std::int64_t>(clamped));
+			const float clamped = colby::core::detail::rust_clamp(value, -1.0e9F, 1.0e9F);
+			// rust's float-to-int cast is defined for nan and answers nought;
+			// the c++ cast is not, so nan is taken out before it.
+			const std::int64_t signed_whole = std::isnan(clamped) ? 0 : static_cast<std::int64_t>(clamped);
+			return std::bit_cast<std::uint64_t>(signed_whole);
 		}
 
 		[[nodiscard]] inline float terrain_lerp(float from, float to, float share) {
@@ -49,6 +54,11 @@ namespace colby::core::abi {
 			const auto high = static_cast<std::uint8_t>((sample >> 16U) & 0xFFU);
 			const auto low = static_cast<std::uint16_t>(sample & 0xFFFFU);
 			return static_cast<float>(high) * 65536.0F + static_cast<float>(low);
+		}
+
+		/// a count of terrain vertices as a float, exactly as rust's u16 narrowing helper.
+		[[nodiscard]] inline float terrain_across(std::uint32_t count) {
+			return static_cast<float>(count > UINT16_MAX ? UINT16_MAX : static_cast<std::uint16_t>(count));
 		}
 
 		[[nodiscard]] inline std::uint64_t rotated_mix_z() {
@@ -168,7 +178,7 @@ namespace colby::core::abi {
 			const float span = std::abs(size) > FLT_EPSILON ? size : SIZE;
 			const Vec2 share = at / span;
 			const std::uint32_t count = std::clamp(octaves, 1U, MAX_OCTAVES);
-			float frequency = std::max(this->frequency, 0.0F);
+			float frequency = colby::core::detail::rust_max(this->frequency, 0.0F);
 			float amplitude = 1.0F;
 			float total = 0.0F;
 			float loudest = 0.0F;
@@ -177,7 +187,7 @@ namespace colby::core::abi {
 				total = std::fma(amplitude, detail::terrain_noise(share * frequency, seed, octave), total);
 				loudest += amplitude;
 				frequency *= 2.0F;
-				amplitude *= std::clamp(roughness, 0.0F, 1.0F);
+				amplitude *= colby::core::detail::rust_clamp(roughness, 0.0F, 1.0F);
 			}
 
 			if (loudest <= FLT_EPSILON) {
@@ -191,9 +201,53 @@ namespace colby::core::abi {
 			const float width = std::abs(step) > FLT_EPSILON ? std::abs(step) : 1.0F;
 			const float along_x = height_at(at + Vec2(width, 0.0F)) - height_at(at - Vec2(width, 0.0F));
 			const float along_z = height_at(at + Vec2(0.0F, width)) - height_at(at - Vec2(0.0F, width));
-			const Vec3 normal(-along_x, 2.0F * width, -along_z);
-			const float length = glm::length(normal);
-			return length > 0.0F ? normal / length : Vec3(0.0F, 1.0F, 0.0F);
+			return colby::core::detail::glam_normalize_or(Vec3(-along_x, 2.0F * width, -along_z),
+														  Vec3(0.0F, 1.0F, 0.0F));
+		}
+
+		/// the geometry this describes, centered on the entity's origin.
+		[[nodiscard]] MeshData build() const {
+			if (!is_ground()) {
+				return {};
+			}
+
+			const std::uint32_t wide = vertices_across();
+			const std::uint32_t cells = cells_across();
+			const float span = size;
+			const float step = span / detail::terrain_across(cells);
+			const float corner = -span * 0.5F;
+			const float repeat = std::abs(tiling) > FLT_EPSILON ? span / tiling : 1.0F;
+			const auto sheet = unwrap::square(span);
+			MeshData mesh;
+			mesh.vertices.reserve(static_cast<std::size_t>(wide) * wide);
+			mesh.indices.reserve(static_cast<std::size_t>(cells) * cells * 6U);
+			mesh.paint.reserve(static_cast<std::size_t>(wide) * wide);
+			mesh.sheet = std::array<std::uint32_t, 2>{sheet, sheet};
+
+			for (std::uint32_t row = 0; row < wide; ++row) {
+				const float z = std::fma(step, detail::terrain_across(row), corner);
+				for (std::uint32_t column = 0; column < wide; ++column) {
+					const float x = std::fma(step, detail::terrain_across(column), corner);
+					const Vec2 flat(x, z);
+					const Vec2 share(detail::terrain_across(column) / detail::terrain_across(cells),
+									 detail::terrain_across(row) / detail::terrain_across(cells));
+					mesh.vertices.emplace_back(Vec3(x, height_at(flat), z), normal_at(flat, step), share * repeat);
+					PaintVertex paint = PaintVertex::PLAIN;
+					paint.uv2 = std::array<float, 2>{unwrap::onto(share.x, sheet), unwrap::onto(share.y, sheet)};
+					mesh.paint.push_back(paint);
+				}
+			}
+
+			for (std::uint32_t row = 0; row < cells; ++row) {
+				for (std::uint32_t column = 0; column < cells; ++column) {
+					const std::uint32_t low = row * wide + column;
+					const std::uint32_t high = low + wide;
+					mesh.indices.insert(mesh.indices.end(), {low, high, low + 1U, low + 1U, high, high + 1U});
+				}
+			}
+
+			tangents(mesh);
+			return mesh;
 		}
 
 		[[nodiscard]] bool operator==(const Terrain&) const = default;

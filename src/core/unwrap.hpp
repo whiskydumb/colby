@@ -7,12 +7,28 @@
 // projection helper are fixed now, because the built-in sphere's second texture
 // set is defined in terms of them.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace colby::core::unwrap {
 
 	/// how many texels at least stand between two charts on a sheet.
 	inline constexpr std::uint32_t GUTTER = 2;
+
+	/// how many texels a world unit of chart covers.
+	inline constexpr float TEXELS = 5.0F;
+
+	namespace detail {
+		inline constexpr double WIDEST = 16384.0;
+	}
+
+	/// the side of the square sheet a stretch of ground so long is laid out on.
+	[[nodiscard]] inline std::uint32_t square(float length) {
+		const double sized = static_cast<double>(length) * static_cast<double>(TEXELS);
+		const double held = std::isnan(sized) ? 0.0 : std::clamp(sized, 0.0, detail::WIDEST);
+		return static_cast<std::uint32_t>(std::ceil(held)) + GUTTER;
+	}
 
 	namespace detail {
 

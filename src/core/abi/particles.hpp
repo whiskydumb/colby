@@ -2,8 +2,8 @@
 
 // what an entity throws off, when it throws particles.
 //
-// only the emitter record is part of task 2b. the live particle pool is host
-// runtime behavior and arrives with the runtime port.
+// the emitter record, one particle and the flat live pool are plain host state:
+// repeatable, bounded and never saved.
 
 #include "core/abi/field.hpp"
 
@@ -184,6 +184,119 @@ namespace colby::core::abi {
 		COLBY_ABI_FIELD(Emitter, opacity, Kind::Float(), "opacity", "how opaque a particle is at its brightest"),
 		COLBY_ABI_FIELD(Emitter, gravity, Kind::Float(), "gravity", "how much of the world's gravity a particle feels"),
 		COLBY_ABI_FIELD(Emitter, drag, Kind::Float(), "drag", "how much of its speed it loses a second, as a share"),
+	};
+
+	/// one live particle.
+	struct Spark {
+		Vec3 position = Vec3(0.0F);
+		Vec3 velocity = Vec3(0.0F);
+		float age = 0.0F;
+		float life = 0.0F;
+		EntityId owner;
+
+		/// how far through its life it is, clamped to nought through one.
+		[[nodiscard]] float through() const {
+			return life > 0.0F ? colby::core::detail::rust_clamp(age / life, 0.0F, 1.0F) : 1.0F;
+		}
+
+		/// whether it is still alive.
+		[[nodiscard]] bool alive() const {
+			return age < life;
+		}
+
+		/// how opaque it is right now, before the emitter's own opacity.
+		[[nodiscard]] float fade() const {
+			constexpr float IN = 0.1F;
+			constexpr float OUT = 0.667F;
+			const float share = through();
+			if (share < IN) {
+				return share / IN;
+			}
+			if (share > OUT) {
+				return (1.0F - share) / (1.0F - OUT);
+			}
+			return 1.0F;
+		}
+
+		[[nodiscard]] bool operator==(const Spark&) const = default;
+	};
+
+	/// every particle alive in the world, and what each emitter is owed.
+	class Sparks {
+	public:
+		/// how many particles are alive.
+		[[nodiscard]] std::size_t size() const {
+			return live_.size();
+		}
+
+		/// whether none are.
+		[[nodiscard]] bool is_empty() const {
+			return live_.empty();
+		}
+
+		/// every live particle, in pool order.
+		[[nodiscard]] const std::vector<Spark>& live() const {
+			return live_;
+		}
+
+		/// every live particle, to be moved by the host.
+		[[nodiscard]] std::vector<Spark>& live_mut() {
+			return live_;
+		}
+
+		/// how much of a particle an entity slot has been owed.
+		[[nodiscard]] float owed(std::size_t slot) const {
+			return slot < owed_.size() ? owed_[slot] : 0.0F;
+		}
+
+		/// records what an entity slot is owed after this step's spawning.
+		void set_owed(std::size_t slot, float owed) {
+			if (slot >= owed_.size()) {
+				owed_.resize(slot + 1U, 0.0F);
+			}
+			owed_[slot] = owed;
+		}
+
+		/// puts a particle in the pool if the world's ceiling has room for it.
+		bool push(const Spark& spark) {
+			if (live_.size() >= MAX_SPARKS) {
+				refused = refused == UINT64_MAX ? UINT64_MAX : refused + 1U;
+				return false;
+			}
+			live_.push_back(spark);
+			return true;
+		}
+
+		/// how many of the pool belong to one entity.
+		[[nodiscard]] std::size_t count(EntityId owner) const {
+			return static_cast<std::size_t>(
+				std::ranges::count_if(live_, [owner](const Spark& spark) { return spark.owner == owner; }));
+		}
+
+		/// drops every dead or orphaned particle, preserving pool order.
+		template <class Alive>
+		void sweep(Alive&& alive) {
+			std::erase_if(live_, [&](const Spark& spark) { return !spark.alive() || !alive(spark.owner); });
+		}
+
+		/// drops every particle an entity threw.
+		void forget(EntityId owner) {
+			std::erase_if(live_, [owner](const Spark& spark) { return spark.owner == owner; });
+		}
+
+		/// empties the pool, the remainders and the refusal counter.
+		void clear() {
+			live_.clear();
+			owed_.clear();
+			refused = 0;
+		}
+
+		/// how many particles the pool refused since the world started.
+		std::uint64_t refused = 0;
+
+	private:
+		std::vector<Spark> live_;
+		std::vector<float> owed_;
 	};
 
 } // namespace colby::core::abi

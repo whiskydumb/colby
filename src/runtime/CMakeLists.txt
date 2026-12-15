@@ -1,6 +1,6 @@
 add_library(colby_lodepng STATIC "${CMAKE_SOURCE_DIR}/third_party/lodepng/lodepng.cpp")
 target_include_directories(colby_lodepng PUBLIC "${CMAKE_SOURCE_DIR}/third_party/lodepng")
-add_library(colby_runtime STATIC runtime.cpp input.cpp step.cpp digest.cpp)
+add_library(colby_runtime STATIC runtime.cpp input.cpp step.cpp digest.cpp terrain.cpp strew.cpp sparks.cpp)
 add_library(colby::runtime ALIAS colby_runtime)
 
 target_include_directories(colby_runtime PUBLIC "${CMAKE_SOURCE_DIR}/src")

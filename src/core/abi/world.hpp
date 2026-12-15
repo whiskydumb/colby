@@ -16,6 +16,7 @@
 #include "core/abi/physics.hpp"
 #include "core/abi/pose.hpp"
 #include "core/abi/skeleton.hpp"
+#include "core/abi/strew_layout.hpp"
 #include "core/api.hpp"
 #include "core/time.hpp"
 
@@ -27,6 +28,9 @@ namespace colby::core::abi {
 
 	/// the state host and game share.
 	struct World {
+		/// a world with the engine's own entity records declared.
+		COLBY_CORE_API World();
+
 		float time = 0.0F;
 		float dt = STEP_SECONDS;
 		std::uint64_t steps = 0;
@@ -46,6 +50,10 @@ namespace colby::core::abi {
 		std::uint32_t contacts = 0;
 		std::uint32_t owed_steps = 0;
 		Entities entities;
+		/// every particle alive in the world. host-written, never saved.
+		Sparks sparks;
+		/// every copy every strewing entity laid. host-written, never saved.
+		Strewn strewn;
 		Joints joints;
 		/// every skeleton pose in the world.
 		Poses poses;

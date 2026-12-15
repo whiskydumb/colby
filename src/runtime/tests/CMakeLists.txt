@@ -4,6 +4,7 @@ colby_add_doctest(
 	main.cpp
 	input_tests.cpp
 	step_tests.cpp
+	systems_tests.cpp
 )
 
 target_link_libraries(colby_runtime_tests PRIVATE colby::physics)

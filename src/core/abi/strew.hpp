@@ -2,8 +2,9 @@
 
 // strewing rules and the painted mask that says where copies may stand.
 //
-// the layout engine itself is runtime behavior over mesh data and is outside
-// task 2b; the record and mask are complete here.
+// the record and mask are complete here; Piece/Patch/Laid are plain data here
+// too, while Key/Layout/Strewn live in strew_layout.hpp because they need a
+// complete entity Transform.
 
 #include "core/abi/record.hpp"
 #include "core/math.hpp"
@@ -19,6 +20,8 @@
 #include <vector>
 
 namespace colby::core::abi {
+
+	struct Transform;
 
 	inline constexpr float PATCH = 8.0F;
 	inline constexpr std::size_t MOST = 262144;
@@ -128,6 +131,51 @@ namespace colby::core::abi {
 		"whether the entity's mesh is strewn over the ground it hangs off, and by what rule",
 		std::span<const Row>(STREWING_ROWS),
 		Strewing::NONE,
+	};
+
+	/// one copy, as it was laid, all in the ground's own space.
+	struct Piece {
+		std::array<float, 3> at{};
+		/// x, y, z, w, the order rust writes a quaternion array in.
+		std::array<float, 4> turn{0.0F, 0.0F, 0.0F, 1.0F};
+		float size = 0.0F;
+		float shade = 0.0F;
+
+		/// how this copy holds what it is a copy of.
+		[[nodiscard]] COLBY_CORE_API Transform transform(const Vec3& held) const;
+
+		[[nodiscard]] bool operator==(const Piece&) const = default;
+	};
+
+	static_assert(sizeof(Piece) == 36);
+
+	/// a run of copies standing on one square of the ground, and the box they fill.
+	struct Patch {
+		std::uint32_t first = 0;
+		std::uint32_t count = 0;
+		std::array<float, 3> low{};
+		std::array<float, 3> high{};
+		float largest = 0.0F;
+
+		/// where its copies are among all of them.
+		[[nodiscard]] std::pair<std::size_t, std::size_t> run() const {
+			const auto at = static_cast<std::size_t>(first);
+			return {at, at + static_cast<std::size_t>(count)};
+		}
+
+		[[nodiscard]] bool operator==(const Patch&) const = default;
+	};
+
+	/// everything one rule laid over one ground.
+	struct Laid {
+		std::vector<Piece> pieces;
+		std::vector<Patch> patches;
+		std::uint64_t drawn = 0;
+		std::uint64_t masked = 0;
+		bool thinned = false;
+		std::uint64_t digest = 0;
+
+		[[nodiscard]] bool operator==(const Laid&) const = default;
 	};
 
 	namespace detail {

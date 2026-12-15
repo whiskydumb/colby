@@ -37,6 +37,7 @@ add_library(
 		abi/pose.cpp
 		abi/record.cpp
 		abi/skeleton.cpp
+		abi/strew.cpp
 		abi/texture.cpp
 		abi/world.cpp
 		error.cpp

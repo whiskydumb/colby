@@ -13,6 +13,7 @@ colby_add_doctest(
 	physics_tests.cpp
 	pose_tests.cpp
 	texture_tests.cpp
+	terrain_strew_tests.cpp
 	defer_tests.cpp
 	error_tests.cpp
 	half_tests.cpp

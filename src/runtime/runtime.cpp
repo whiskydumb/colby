@@ -13,7 +13,10 @@
 #include "physics/simulation.hpp"
 #include "runtime/digest.hpp"
 #include "runtime/input.hpp"
+#include "runtime/sparks.hpp"
 #include "runtime/step.hpp"
+#include "runtime/strew.hpp"
+#include "runtime/terrain.hpp"
 
 #include <lodepng.h>
 
@@ -1835,7 +1838,17 @@ namespace colby::runtime {
 			world.snap_camera();
 			world.settle();
 
+			terrain::Ground ground;
 			step::Slots slots;
+			slots.terrain_sync = [&ground](core::abi::World& stepped) {
+				terrain::sync(stepped, ground);
+			};
+			slots.strew_sync = [](core::abi::World& stepped) {
+				strew::sync(stepped);
+			};
+			slots.sparks_step = [](core::abi::World& stepped) {
+				sparks::step(stepped);
+			};
 			slots.game_update = [&orbit](core::abi::World& stepped) {
 				orbit.update(stepped);
 			};

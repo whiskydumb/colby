@@ -2,6 +2,13 @@
 
 namespace colby::core::abi {
 
+	World::World() {
+		[[maybe_unused]] const auto declared_drawing = entities.declare(DRAWING);
+		[[maybe_unused]] const auto declared_editing = entities.declare(EDITING);
+		[[maybe_unused]] const auto declared_baking = entities.declare(BAKING);
+		[[maybe_unused]] const auto declared_strewing = entities.declare(STREWING);
+	}
+
 	net::Aim World::pointing() const {
 		const Vec2 viewport(input.viewport[0], input.viewport[1]);
 		const Vec2 pointer(input.cursor[0], input.cursor[1]);
