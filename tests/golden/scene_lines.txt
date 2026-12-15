@@ -1,0 +1,28 @@
+scene_lines_numeric version 1
+size 1280 720
+main tested 22 total 24 capacity 4096
+main_vertex 0 position be4ccccd 3faccccd be99999a color 3dcccccd 3f666666 3f800000
+main_vertex 1 position 402ccccd 3f8ccccd bf4ccccd color 3dcccccd 3f666666 3f800000
+main_vertex 2 position c0200000 3e4ccccd 0 color 3f800000 3dcccccd 3dcccccd
+main_vertex 3 position be4ccccd 3e4ccccd 0 color 3f800000 3dcccccd 3dcccccd
+main_vertex 4 position 3e4ccccd be4ccccd be4ccccd color 3f800000 3f666666 3dcccccd
+main_vertex 5 position 40333333 3f666666 becccccd color 3f800000 3f666666 3dcccccd
+main_vertex 6 position c019999a bf266666 3f19999a color 3f800000 3f000000 3d4ccccd
+main_vertex 7 position bfa00000 3e800000 3f19999a color 3f800000 3f000000 3d4ccccd
+main_vertex 8 position bfa00000 3e800000 3f19999a color 3f800000 3f000000 3d4ccccd
+main_vertex 9 position bfb6147b 3deb851e 3efb1fca color 3f800000 3f000000 3d4ccccd
+main_vertex 10 position bfa00000 3e800000 3f19999a color 3f800000 3f000000 3d4ccccd
+main_vertex 11 position bfb6147b 3deb851e 3f35a34f color 3f800000 3f000000 3d4ccccd
+main_vertex 12 position bfa00000 3e800000 3f19999a color 3f800000 3f000000 3d4ccccd
+main_vertex 13 position bfbeb852 3e4e147c 3f19999a color 3f800000 3f000000 3d4ccccd
+main_vertex 14 position bfa00000 3e800000 3f19999a color 3f800000 3f000000 3d4ccccd
+main_vertex 15 position bfad70a4 3ceb8514 3f19999a color 3f800000 3f000000 3d4ccccd
+main_vertex 16 position 4007ae14 be19999a 3f4ccccd color 3f800000 3f800000 3f800000
+main_vertex 17 position 401eb852 be19999a 3f4ccccd color 3f800000 3f800000 3f800000
+main_vertex 18 position 40133333 bea8f5c3 3f4ccccd color 3f800000 3f800000 3f800000
+main_vertex 19 position 40133333 3cf5c290 3f4ccccd color 3f800000 3f800000 3f800000
+main_vertex 20 position 40133333 be19999a 3f1eb852 color 3f800000 3f800000 3f800000
+main_vertex 21 position 40133333 be19999a 3f7ae148 color 3f800000 3f800000 3f800000
+main_vertex 22 position c0200000 3f266666 0 color 3f800000 3e4ccccd 3f4ccccd
+main_vertex 23 position be4ccccd 3f266666 0 color 3f800000 3e4ccccd 3f4ccccd
+empty tested 0 total 0 capacity 4096

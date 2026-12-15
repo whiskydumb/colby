@@ -173,6 +173,35 @@ impl Lines {
 		queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(&self.scratch));
 	}
 
+	/// How many vertices the depth-tested run holds.
+	///
+	/// Harness-only state: the port diff needs the split, not a renderer shaped
+	/// around exposing it.
+	#[must_use]
+	pub(crate) const fn tested_vertices(&self) -> u32 { self.tested }
+
+	/// How many vertices the whole upload holds.
+	#[must_use]
+	pub(crate) fn total_vertices(&self) -> u32 {
+		u32::try_from(self.scratch.len()).unwrap_or(0)
+	}
+
+	/// How many vertices the never-shrinking buffer holds.
+	#[must_use]
+	pub(crate) const fn capacity(&self) -> u64 { self.capacity }
+
+	/// The upload as exact f32 bits, position xyz then color rgb for every end.
+	#[must_use]
+	pub(crate) fn vertex_words(&self) -> Vec<u32> {
+		let mut words = Vec::with_capacity(self.scratch.len() * 6);
+		for vertex in &self.scratch {
+			for value in vertex.position.iter().chain(vertex.color.iter()) {
+				words.push(value.to_bits());
+			}
+		}
+		words
+	}
+
 	/// Records both runs into a pass the scene has already drawn into.
 	///
 	/// Group 0 is set again rather than inherited: what the scene left bound is

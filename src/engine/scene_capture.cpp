@@ -1022,6 +1022,61 @@ namespace colby::engine {
 		return scene;
 	}
 
+	SceneDescription lines_scene_description(bool empty) {
+		SceneDescription scene;
+		scene.shadows = false;
+		scene.occlusion = false;
+		scene.reflections = false;
+		scene.cover = false;
+		scene.camera.position = Vec3(0.0F, 0.15F, 5.0F);
+		scene.camera.target = Vec3(0.0F, 0.25F, 0.0F);
+		scene.camera.up = Vec3(0.0F, 1.0F, 0.0F);
+		scene.camera.fov_y = 0.9F;
+		scene.camera.near = 0.1F;
+		scene.camera.far = 100.0F;
+		scene.light = Vec3(0.0F, 0.0F, -1.0F);
+		scene.ambient = Vec3(0.22F);
+		scene.clear = Vec3(0.015F, 0.02F, 0.04F);
+
+		Material floor_material = Material::DEFAULT;
+		floor_material.base_color = Vec3(0.16F, 0.17F, 0.20F);
+		floor_material.roughness = 0.85F;
+		const MaterialId floor = scene.materials.insert("test/lines_floor", floor_material);
+		Material wall_material = Material::DEFAULT;
+		wall_material.base_color = Vec3(0.62F, 0.28F, 0.10F);
+		wall_material.roughness = 0.7F;
+		const MaterialId wall = scene.materials.insert("test/lines_wall", wall_material);
+		Material glass_material = Material::DEFAULT;
+		glass_material.base_color = Vec3(0.25F, 0.55F, 1.0F);
+		glass_material.opacity = 0.48F;
+		glass_material.blend = Blend::Alpha;
+		glass_material.roughness = 0.2F;
+		const MaterialId glass = scene.materials.insert("test/lines_glass", glass_material);
+
+		const auto add = [&scene](MaterialId material, MeshId mesh, const Vec3& position, const Vec3& scale) {
+			Transform transform = Transform::IDENTITY;
+			transform.position = position;
+			transform.scale = scale;
+			scene.entities.push_back(SceneEntity{
+				.renderable = core::abi::Renderable::of(mesh, material, Vec3(1.0F)),
+				.transform = transform,
+			});
+		};
+		add(floor, MeshId::QUAD, Vec3(0.0F, -1.0F, 0.0F), Vec3(7.0F, 1.0F, 7.0F));
+		add(wall, MeshId::CUBE, Vec3(-1.35F, 0.0F, 1.7F), Vec3(1.6F, 2.0F, 0.25F));
+		add(glass, MeshId::CUBE, Vec3(1.35F, 0.0F, 1.7F), Vec3(2.3F, 2.0F, 0.05F));
+
+		if (!empty) {
+			scene.debug.line(Vec3(-0.2F, 1.35F, -0.3F), Vec3(2.7F, 1.1F, -0.8F), core::abi::debug::CYAN);
+			scene.debug.on_top().line(Vec3(-2.5F, 0.65F, 0.0F), Vec3(-0.2F, 0.65F, 0.0F), core::abi::debug::MAGENTA);
+			scene.debug.line(Vec3(-2.5F, 0.2F, 0.0F), Vec3(-0.2F, 0.2F, 0.0F), core::abi::debug::RED);
+			scene.debug.line(Vec3(0.2F, -0.2F, -0.2F), Vec3(2.8F, 0.9F, -0.4F), core::abi::debug::YELLOW);
+			scene.debug.arrow(Vec3(-2.4F, -0.65F, 0.6F), Vec3(-1.25F, 0.25F, 0.6F), core::abi::debug::ORANGE);
+			scene.debug.point(Vec3(2.3F, -0.15F, 0.8F), 0.18F, core::abi::debug::WHITE);
+		}
+		return scene;
+	}
+
 	namespace {
 
 		/// the deterministic grid every probes harness probe stands on.
@@ -1319,6 +1374,10 @@ namespace colby::engine {
 
 	core::Result<SparkReadback> SceneCapture::sparks_readback() const {
 		return impl_->scene->sparks_readback();
+	}
+
+	core::Result<LinesReadback> SceneCapture::lines_readback() const {
+		return impl_->scene->lines_readback();
 	}
 
 	core::Result<LightmapReadback> SceneCapture::lightmap_readback() const {

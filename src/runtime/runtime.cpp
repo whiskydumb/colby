@@ -66,6 +66,7 @@ namespace colby::runtime {
 		constexpr std::string_view COVER_DIFF_FLAG = "--cover-diff";
 		constexpr std::string_view STREW_DIFF_FLAG = "--strew-diff";
 		constexpr std::string_view SPARKS_DIFF_FLAG = "--sparks-diff";
+		constexpr std::string_view LINES_DIFF_FLAG = "--lines-diff";
 		constexpr std::string_view LIGHTMAP_DIFF_FLAG = "--lightmap-diff";
 		constexpr std::string_view PROBES_DIFF_FLAG = "--probes-diff";
 		constexpr std::string_view STEPS_FLAG = "--steps";
@@ -90,6 +91,7 @@ namespace colby::runtime {
 			bool cover_diff = false;
 			bool strew_diff = false;
 			bool sparks_diff = false;
+			bool lines_diff = false;
 			bool lightmap_diff = false;
 			bool probes_diff = false;
 			bool steps_mode = false;
@@ -201,6 +203,11 @@ namespace colby::runtime {
 
 				if (word == SPARKS_DIFF_FLAG) {
 					options.sparks_diff = true;
+					continue;
+				}
+
+				if (word == LINES_DIFF_FLAG) {
+					options.lines_diff = true;
 					continue;
 				}
 
@@ -1834,6 +1841,70 @@ namespace colby::runtime {
 			return {};
 		}
 
+		inline void append_lines_numeric(std::string& numeric, std::string_view label,
+										 const engine::LinesReadback& lines) {
+			numeric += std::format("{} tested {} total {} capacity {}\n", label, lines.tested_vertices,
+								   lines.total_vertices, lines.capacity);
+			for (std::size_t index = 0; index < lines.vertex_words.size(); ++index) {
+				const auto& words = lines.vertex_words[index];
+				numeric += std::format("{}_vertex {} position {:x} {:x} {:x} color {:x} {:x} {:x}\n", label, index,
+									   words[0], words[1], words[2], words[3], words[4], words[5]);
+			}
+		}
+
+		[[nodiscard]] core::Result<> lines_diff() {
+			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!opened) {
+				return std::unexpected(opened.error());
+			}
+			COLBY_DEFER(SDL_Quit());
+			const engine::SceneDescription scene = engine::lines_scene_description(false);
+			auto actual = opened->capture->render(scene);
+			if (!actual) {
+				return std::unexpected(actual.error());
+			}
+			auto lines = opened->capture->lines_readback();
+			if (!lines) {
+				return std::unexpected(lines.error());
+			}
+			std::string numeric = "scene_lines_numeric version 1\nsize 1280 720\n";
+			append_lines_numeric(numeric, "main", *lines);
+
+			auto empty_capture = create_numeric_capture(*opened->gpu, WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!empty_capture) {
+				return std::unexpected(empty_capture.error());
+			}
+			const engine::SceneDescription empty_scene = engine::lines_scene_description(true);
+			auto empty_picture = (*empty_capture)->render(empty_scene);
+			if (!empty_picture) {
+				return std::unexpected(empty_picture.error());
+			}
+			auto empty_lines = (*empty_capture)->lines_readback();
+			if (!empty_lines) {
+				return std::unexpected(empty_lines.error());
+			}
+			append_lines_numeric(numeric, "empty", *empty_lines);
+
+			if (const auto checked =
+					exact_numeric_text(std::filesystem::path("tests") / "golden" / "scene_lines.txt", numeric, "lines");
+				!checked) {
+				return std::unexpected(checked.error());
+			}
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_lines.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			if (const auto diffed =
+					finish_picture_diff(*expected, *actual, "scene_lines_actual.png", "scene_lines_diff.png", "lines");
+				!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			return {};
+		}
+
 		void append_lightmap_numeric(std::string& numeric, std::string_view label,
 									 const engine::LightmapReadback& lightmap, const engine::SceneDrawReadback& draw) {
 			numeric += std::format("{} reading {} slot {} revision {} width {} height {} handed {} capacity {}\n",
@@ -2127,6 +2198,9 @@ namespace colby::runtime {
 		}
 		if (options.sparks_diff) {
 			return sparks_diff();
+		}
+		if (options.lines_diff) {
+			return lines_diff();
 		}
 		if (options.lightmap_diff) {
 			return lightmap_diff();

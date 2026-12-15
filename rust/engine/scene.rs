@@ -2387,6 +2387,19 @@ impl Scene {
 		out
 	}
 
+	/// The debug-line split and total of the last frame: depth-tested vertices,
+	/// then all vertices.
+	#[must_use]
+	pub fn line_counts(&self) -> (u32, u32) { (self.lines.tested_vertices(), self.lines.total_vertices()) }
+
+	/// How many line vertices the never-shrinking buffer holds.
+	#[must_use]
+	pub fn line_capacity(&self) -> u64 { self.lines.capacity() }
+
+	/// The line upload of the last frame as exact f32 bits.
+	#[must_use]
+	pub fn line_vertex_words(&self) -> Vec<u32> { self.lines.vertex_words() }
+
 	/// The particle runs of the last frame, flattened for the golden scene
 	/// harness: blend row, texture slot, first instance and count.
 	#[must_use]

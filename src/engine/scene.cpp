@@ -19,6 +19,7 @@
 #include <bit>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <optional>
 #include <tuple>
@@ -150,6 +151,7 @@ namespace colby::engine {
 			Paint decals[MAX_DECALS];
 		};
 		static_assert(sizeof(Globals) == 7904);
+		static_assert(offsetof(Globals, view_projection) == 0);
 
 		struct Placement {
 			float model[16]{};
@@ -206,6 +208,7 @@ namespace colby::engine {
 		constexpr float FOCUS_MAX_BLUR = 64.0F;
 		constexpr float FOCUS_MIN_RANGE = 1.0e-4F;
 		constexpr std::size_t SPARK_INITIAL_CAPACITY = 512;
+		constexpr std::size_t LINE_INITIAL_CAPACITY = 4096;
 
 		/// one mip chain waiting for its copy into device memory.
 		struct UploadedTexture {
@@ -292,6 +295,14 @@ namespace colby::engine {
 			VkDescriptorSet set = VK_NULL_HANDLE;
 			std::uint32_t revision = UINT32_MAX;
 		};
+
+		/// one endpoint of one debug line, tightly matching rust's LineVertex.
+		struct LineVertex {
+			float position[3]{};
+			float color[3]{};
+		};
+		static_assert(sizeof(LineVertex) == 24);
+		static_assert(alignof(LineVertex) == 4);
 
 		struct Batch {
 			std::size_t mesh = 0;
@@ -775,6 +786,109 @@ namespace colby::engine {
 				at = scene_parent(scene, at);
 			}
 			return true;
+		}
+
+		/// one debug-line pipeline: the depth-tested half or the always-on-top half.
+		[[nodiscard]] Result<detail::UniqueHandle<VkPipeline>>
+		line_pipeline(VkDevice device, VkShaderModule shader, VkPipelineLayout layout, bool depth_tested) {
+			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeroed vulkan structs are required
+			std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+			stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+			stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+			stages[0].module = shader;
+			stages[0].pName = "vertex_main";
+			stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+			stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+			stages[1].module = shader;
+			stages[1].pName = "fragment_main";
+			VkVertexInputBindingDescription binding{};
+			binding.binding = 0;
+			binding.stride = sizeof(LineVertex);
+			binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+			std::array<VkVertexInputAttributeDescription, 2> attributes{};
+			attributes[0].location = 0;
+			attributes[0].binding = 0;
+			attributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+			attributes[0].offset = offsetof(LineVertex, position);
+			attributes[1].location = 1;
+			attributes[1].binding = 0;
+			attributes[1].format = VK_FORMAT_R32G32B32_SFLOAT;
+			attributes[1].offset = offsetof(LineVertex, color);
+			VkPipelineVertexInputStateCreateInfo vertex_input{};
+			vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+			vertex_input.vertexBindingDescriptionCount = 1;
+			vertex_input.pVertexBindingDescriptions = &binding;
+			vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size());
+			vertex_input.pVertexAttributeDescriptions = attributes.data();
+			VkPipelineInputAssemblyStateCreateInfo assembly{};
+			assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+			assembly.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+			VkPipelineViewportStateCreateInfo viewport{};
+			viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+			viewport.viewportCount = 1;
+			viewport.scissorCount = 1;
+			VkPipelineRasterizationStateCreateInfo raster{};
+			raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+			raster.polygonMode = VK_POLYGON_MODE_FILL;
+			raster.cullMode = VK_CULL_MODE_NONE;
+			raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+			raster.lineWidth = 1.0F;
+			// NOLINTNEXTLINE(bugprone-invalid-enum-default-initialization): zeroed vulkan structs are required
+			VkPipelineMultisampleStateCreateInfo multisample{};
+			multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+			multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+			VkPipelineDepthStencilStateCreateInfo depth{};
+			depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+			depth.depthTestEnable = VK_TRUE;
+			depth.depthWriteEnable = depth_tested ? VK_TRUE : VK_FALSE;
+			depth.depthCompareOp = depth_tested ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_ALWAYS;
+			VkPipelineColorBlendAttachmentState color{};
+			color.colorWriteMask = static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_R_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_G_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_B_BIT) |
+								   static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_A_BIT);
+			VkPipelineColorBlendStateCreateInfo blending{};
+			blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+			blending.attachmentCount = 1;
+			blending.pAttachments = &color;
+			const std::array dynamic{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+			VkPipelineDynamicStateCreateInfo dynamic_state{};
+			dynamic_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+			dynamic_state.dynamicStateCount = static_cast<std::uint32_t>(dynamic.size());
+			dynamic_state.pDynamicStates = dynamic.data();
+			VkPipelineRenderingCreateInfo rendering{};
+			rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+			const std::array formats{VK_FORMAT_R16G16B16A16_SFLOAT};
+			rendering.colorAttachmentCount = 1;
+			rendering.pColorAttachmentFormats = formats.data();
+			rendering.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+			VkGraphicsPipelineCreateInfo info{};
+			info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+			info.pNext = &rendering;
+			info.stageCount = 2;
+			info.pStages = stages.data();
+			info.pVertexInputState = &vertex_input;
+			info.pInputAssemblyState = &assembly;
+			info.pViewportState = &viewport;
+			info.pRasterizationState = &raster;
+			info.pMultisampleState = &multisample;
+			info.pDepthStencilState = &depth;
+			info.pColorBlendState = &blending;
+			info.pDynamicState = &dynamic_state;
+			info.layout = layout;
+			VkPipeline held = VK_NULL_HANDLE;
+			if (const VkResult result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &held);
+				result != VK_SUCCESS) {
+				return std::unexpected(detail::vk_error(depth_tested ? "creating the depth-tested line pipeline" :
+																	   "creating the on-top line pipeline",
+														result));
+			}
+			return vkutil::device_handle<VkPipeline, vkDestroyPipeline>(device, held);
+		}
+
+		/// the next power of two, with one as the floor exactly as rust's u64::next_power_of_two.
+		[[nodiscard]] constexpr std::size_t line_capacity_for(std::size_t wanted) {
+			return wanted <= 1 ? 1 : std::bit_ceil(wanted);
 		}
 
 		/// rust Cloud::lay_out over the harness table: pool order, visibility cache, run sort and exact arithmetic.
@@ -1576,6 +1690,14 @@ namespace colby::engine {
 		std::filesystem::path spark_shader_path;
 		detail::UniqueHandle<VkShaderModule> spark_shader;
 		std::array<detail::UniqueHandle<VkPipeline>, 2> spark_pipelines;
+		VmaBuffer line_vertices;
+		std::size_t line_capacity = 0;
+		std::vector<LineVertex> line_scratch;
+		std::size_t line_tested = 0;
+		detail::UniqueHandle<VkShaderModule> line_shader;
+		detail::UniqueHandle<VkPipelineLayout> line_pipeline_layout;
+		detail::UniqueHandle<VkPipeline> line_behind_pipeline;
+		detail::UniqueHandle<VkPipeline> line_over_pipeline;
 		detail::UniqueHandle<VkDescriptorSetLayout> frame_layout;
 		detail::UniqueHandle<VkDescriptorSetLayout> material_layout;
 		detail::UniqueHandle<VkDescriptorSetLayout> joints_layout;
@@ -2013,6 +2135,59 @@ namespace colby::engine {
 			return {};
 		}
 
+		inline void line_push(std::vector<LineVertex>& scratch, const Vec3& position, const Vec3& color) {
+			scratch.push_back(LineVertex{
+				.position = {position.x, position.y, position.z},
+				.color = {color.x, color.y, color.z},
+			});
+		}
+
+		inline void line_push_line(std::vector<LineVertex>& scratch, const core::abi::debug::Line& line) {
+			line_push(scratch, line.from, line.color);
+			line_push(scratch, line.to, line.color);
+		}
+
+		/// rust Lines::upload: ordinary lines first in table order, then the always-on-top ones.
+		[[nodiscard]] inline Result<> line_upload(SceneRenderer::Impl& impl, const SceneDescription& scene) {
+			impl.line_scratch.clear();
+			impl.line_tested = 0;
+			for (const core::abi::debug::Line& line : scene.debug.lines()) {
+				if (!line.on_top) {
+					line_push_line(impl.line_scratch, line);
+				}
+			}
+			impl.line_tested = impl.line_scratch.size();
+			for (const core::abi::debug::Line& line : scene.debug.lines()) {
+				if (line.on_top) {
+					line_push_line(impl.line_scratch, line);
+				}
+			}
+			if (impl.line_scratch.empty()) {
+				return {};
+			}
+
+			const std::size_t wanted = impl.line_scratch.size();
+			if (wanted > impl.line_capacity) {
+				const std::size_t capacity = line_capacity_for(wanted);
+				auto buffer = vma_detail::buffer(impl.gpu->allocator(), nullptr, capacity * sizeof(LineVertex),
+												 static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) |
+													 static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+												 "growing the debug lines buffer");
+				if (!buffer) {
+					return std::unexpected(buffer.error());
+				}
+				impl.line_vertices = std::move(*buffer);
+				impl.line_capacity = capacity;
+			}
+			if (auto written =
+					write_host_buffer(impl.gpu->allocator(), impl.line_vertices, impl.line_scratch.data(),
+									  impl.line_scratch.size() * sizeof(LineVertex), "writing the debug line vertices");
+				!written) {
+				return std::unexpected(written.error());
+			}
+			return {};
+		}
+
 		/// rust Sparks::upload: lay the cloud out, grow the buffer only upward, write it, and bind used pictures.
 		[[nodiscard]] inline Result<> spark_upload(SceneRenderer::Impl& impl, const SceneDescription& scene) {
 			spark_lay_out(scene, impl.textures.size(), impl.spark_cloud);
@@ -2194,6 +2369,34 @@ namespace colby::engine {
 							  vkutil::binding(12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_VERTEX_BIT),
 							  vkutil::binding(13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment)},
 							 "creating the frame descriptor layout"));
+		COLBY_SCENE_TAKE(impl->line_vertices,
+						 vma_detail::buffer(allocator, nullptr, LINE_INITIAL_CAPACITY * sizeof(LineVertex),
+											static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) |
+												static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+											"creating the debug lines buffer"));
+		impl->line_capacity = LINE_INITIAL_CAPACITY;
+		auto loaded_lines = shader::create_shader_module(device, cover_shader_path.parent_path() / "lines.spv");
+		if (!loaded_lines) {
+			return std::unexpected(loaded_lines.error());
+		}
+		impl->line_shader = vkutil::device_handle<VkShaderModule, vkDestroyShaderModule>(device, *loaded_lines);
+		VkPipelineLayoutCreateInfo line_layout{};
+		line_layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+		line_layout.setLayoutCount = 1;
+		const std::array<VkDescriptorSetLayout, 1> line_frame_layouts{impl->frame_layout.get()};
+		line_layout.pSetLayouts = line_frame_layouts.data();
+		VkPipelineLayout held_line_layout = VK_NULL_HANDLE;
+		if (const VkResult result = vkCreatePipelineLayout(device, &line_layout, nullptr, &held_line_layout);
+			result != VK_SUCCESS) {
+			return std::unexpected(detail::vk_error("creating the debug lines pipeline layout", result));
+		}
+		impl->line_pipeline_layout =
+			vkutil::device_handle<VkPipelineLayout, vkDestroyPipelineLayout>(device, held_line_layout);
+		COLBY_SCENE_TAKE(impl->line_behind_pipeline,
+						 line_pipeline(device, impl->line_shader.get(), impl->line_pipeline_layout.get(), true));
+		COLBY_SCENE_TAKE(impl->line_over_pipeline,
+						 line_pipeline(device, impl->line_shader.get(), impl->line_pipeline_layout.get(), false));
+
 		COLBY_SCENE_TAKE(impl->material_layout,
 						 vkutil::descriptor_layout(device,
 												   {vkutil::binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fragment),
@@ -2879,11 +3082,6 @@ namespace colby::engine {
 			}
 		}
 
-		// particles lay out after the picture table exactly as rust's sync_tables does.
-		if (auto uploaded_sparks = spark_upload(impl, scene); !uploaded_sparks) {
-			return std::unexpected(uploaded_sparks.error());
-		}
-
 		// material bind groups: rebuilt when the material or any picture it names moves.
 		if (impl.materials.size() < scene.materials.size()) {
 			impl.materials.resize(scene.materials.size());
@@ -2964,6 +3162,14 @@ namespace colby::engine {
 				vkFreeDescriptorSets(device, impl.descriptor_pool.get(), 1, &impl.materials[slot].set);
 			}
 			impl.materials[slot] = std::move(uploaded);
+		}
+
+		// debug lines upload after materials and before particles, exactly rust sync_tables.
+		if (auto uploaded_lines = line_upload(impl, scene); !uploaded_lines) {
+			return std::unexpected(uploaded_lines.error());
+		}
+		if (auto uploaded_sparks = spark_upload(impl, scene); !uploaded_sparks) {
+			return std::unexpected(uploaded_sparks.error());
 		}
 
 		// strewing buffers: persistent per entity slot, rebuilt only when every
@@ -4926,6 +5132,25 @@ namespace colby::engine {
 			VkBuffer instance_buffer = instances.get();
 			vkCmdBindVertexBuffers(impl.command, 1, 1, &instance_buffer, &zero);
 		}
+		if (!impl.line_scratch.empty()) {
+			const VkDeviceSize zero = 0;
+			VkBuffer vertices = impl.line_vertices.get();
+			vkCmdBindVertexBuffers(impl.command, 0, 1, &vertices, &zero);
+			const auto tested = static_cast<std::uint32_t>(impl.line_tested);
+			const auto total = static_cast<std::uint32_t>(impl.line_scratch.size());
+			if (tested != 0) {
+				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.line_behind_pipeline.get());
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.line_pipeline_layout.get(),
+										0, 1, &impl.frame_set, 0, nullptr);
+				vkCmdDraw(impl.command, tested, 1, 0, 0);
+			}
+			if (total != tested) {
+				vkCmdBindPipeline(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.line_over_pipeline.get());
+				vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.line_pipeline_layout.get(),
+										0, 1, &impl.frame_set, 0, nullptr);
+				vkCmdDraw(impl.command, total - tested, 1, tested, 0);
+			}
+		}
 		draw_batch_list(blended, -1, impl.cover_indirect, batches.size(), main_pipeline_of);
 		if (!impl.spark_cloud.runs.empty() && impl.spark_pipelines[0] && impl.spark_pipelines[1]) {
 			vkCmdBindDescriptorSets(impl.command, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.spark_pipeline_layout.get(), 0,
@@ -5169,6 +5394,30 @@ namespace colby::engine {
 				instance[word] = (*words)[(index * 8U) + word];
 			}
 			out.instance_words.push_back(instance);
+		}
+		return out;
+	}
+
+	core::Result<LinesReadback> SceneRenderer::lines_readback() const {
+		const Impl& impl = *impl_;
+		LinesReadback out{};
+		out.tested_vertices = static_cast<std::uint32_t>(impl.line_tested);
+		out.total_vertices = static_cast<std::uint32_t>(impl.line_scratch.size());
+		out.capacity = static_cast<std::uint32_t>(std::min<std::size_t>(impl.line_capacity, UINT32_MAX));
+		if (out.total_vertices == 0) {
+			return out;
+		}
+		auto words = buffer_words(impl, impl.line_vertices, out.total_vertices * 6U, "reading the debug line vertices");
+		if (!words) {
+			return std::unexpected(words.error());
+		}
+		out.vertex_words.reserve(out.total_vertices);
+		for (std::uint32_t index = 0; index < out.total_vertices; ++index) {
+			std::array<std::uint32_t, 6> vertex{};
+			for (std::uint32_t word = 0; word < 6U; ++word) {
+				vertex[word] = (*words)[(index * 6U) + word];
+			}
+			out.vertex_words.push_back(vertex);
 		}
 		return out;
 	}

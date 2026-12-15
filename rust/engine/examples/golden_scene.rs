@@ -24,6 +24,7 @@ use colby_core::{
 		MeshId, Pose, Post, Renderable, STREWING, SkinVertex, Spark, SparkBlend, Strewing,
 		Terrain, Texel, TextureData, TextureId, Transform, World,
 		cvar::Value,
+		debug,
 		material::{Blend, MaterialId},
 		mesh,
 		physics::{Body, BodyKind, Shape},
@@ -2805,6 +2806,179 @@ fn decal_world() -> World {
 	world
 }
 
+/// The debug-line golden world: a wall hiding ordinary lines, an on-top line
+/// crossing it, and a pane whose alpha blend must still tint the lines behind it.
+fn lines_world(empty: bool) -> World {
+	let mut world = World::new();
+
+	world.light = Vec3::new(0.0, 0.0, -1.0);
+	world.ambient = Vec3::splat(0.22);
+	world.clear = Vec3::new(0.015, 0.02, 0.04);
+	world.camera.position = Vec3::new(0.0, 0.15, 5.0);
+	world.camera.target = Vec3::new(0.0, 0.25, 0.0);
+	world.camera.up = Vec3::Y;
+	world.camera.fov_y = 0.9;
+	world.camera.near = 0.1;
+	world.camera.far = 100.0;
+
+	// exactly the comparison harness's rendering switches: no msaa, shadows,
+	// screen-space passes or cover pass, because the C++ port does not have msaa
+	// and this slice is about neither of the others.
+	world
+		.cvars
+		.var("r.shadows", Value::Bool(true), "");
+	world.cvars.var("r.msaa", Value::Float(4.0), "");
+	world
+		.cvars
+		.var("r.occlusion", Value::Float(1.0), "");
+	world
+		.cvars
+		.var("r.reflections", Value::Float(1.0), "");
+	world.cvars.var("r.cover", Value::Bool(true), "");
+	for (name, value) in [
+		("r.shadows", "false"),
+		("r.msaa", "1"),
+		("r.occlusion", "0"),
+		("r.reflections", "0"),
+		("r.cover", "false"),
+	] {
+		assert!(world.cvars.set(name, value), "`{name}` takes `{value}`");
+	}
+
+	let floor = world.materials.insert("test/lines_floor", Material {
+		base_color: Vec3::new(0.16, 0.17, 0.20),
+		roughness: 0.85,
+		..Material::DEFAULT
+	});
+	let wall = world.materials.insert("test/lines_wall", Material {
+		base_color: Vec3::new(0.62, 0.28, 0.10),
+		roughness: 0.7,
+		..Material::DEFAULT
+	});
+	let glass = world.materials.insert("test/lines_glass", Material {
+		base_color: Vec3::new(0.25, 0.55, 1.0),
+		opacity: 0.48,
+		blend: Blend::Alpha,
+		roughness: 0.2,
+		..Material::DEFAULT
+	});
+
+	let add = |world: &mut World, material, mesh_id, position, scale| {
+		let entity = world.entities.spawn_at(Transform {
+			position,
+			rotation: Quat::IDENTITY,
+			scale,
+		});
+		world
+			.entities
+			.set_renderable(entity, Renderable::of(mesh_id, material, Vec3::ONE));
+	};
+	add(
+		&mut world,
+		floor,
+		MeshId::QUAD,
+		Vec3::new(0.0, -1.0, 0.0),
+		Vec3::new(7.0, 1.0, 7.0),
+	);
+	add(
+		&mut world,
+		wall,
+		MeshId::CUBE,
+		Vec3::new(-1.35, 0.0, 1.7),
+		Vec3::new(1.6, 2.0, 0.25),
+	);
+	add(
+		&mut world,
+		glass,
+		MeshId::CUBE,
+		Vec3::new(1.35, 0.0, 1.7),
+		Vec3::new(2.3, 2.0, 0.05),
+	);
+
+	if !empty {
+		world.debug.line(
+			Vec3::new(-0.2, 1.35, -0.3),
+			Vec3::new(2.7, 1.1, -0.8),
+			debug::CYAN,
+		);
+		world.debug.on_top().line(
+			Vec3::new(-2.5, 0.65, 0.0),
+			Vec3::new(-0.2, 0.65, 0.0),
+			debug::MAGENTA,
+		);
+		world.debug.line(
+			Vec3::new(-2.5, 0.2, 0.0),
+			Vec3::new(-0.2, 0.2, 0.0),
+			debug::RED,
+		);
+		world.debug.line(
+			Vec3::new(0.2, -0.2, -0.2),
+			Vec3::new(2.8, 0.9, -0.4),
+			debug::YELLOW,
+		);
+		world.debug.arrow(
+			Vec3::new(-2.4, -0.65, 0.6),
+			Vec3::new(-1.25, 0.25, 0.6),
+			debug::ORANGE,
+		);
+		world
+			.debug
+			.point(Vec3::new(2.3, -0.15, 0.8), 0.18, debug::WHITE);
+	}
+
+	world
+}
+
+/// One capture's line state in the exact text the port compares byte for byte.
+fn append_line_numeric(text: &mut String, label: &str, capture: &mut Capture) {
+	let (tested, total) = capture.scene_mut().line_counts();
+	writeln!(
+		text,
+		"{label} tested {tested} total {total} capacity {}",
+		capture.scene_mut().line_capacity()
+	)
+	.expect("a string writes itself");
+	let words = capture.scene_mut().line_vertex_words();
+	for (index, vertex) in words.chunks_exact(6).enumerate() {
+		writeln!(
+			text,
+			"{label}_vertex {index} position {:x} {:x} {:x} color {:x} {:x} {:x}",
+			vertex[0], vertex[1], vertex[2], vertex[3], vertex[4], vertex[5]
+		)
+		.expect("a string writes itself");
+	}
+}
+
+/// The line golden, cold, with the exact vertex upload beside it.
+fn write_lines(gpu: &Gpu) -> Result<(), String> {
+	let mut world = lines_world(false);
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the line capture does not open: {error}"))?;
+	let image = capture
+		.shoot(&mut world)
+		.map_err(|error| format!("the line picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_lines.png")))
+		.map_err(|error| format!("the line picture is not written: {error}"))?;
+
+	let mut text = format!("scene_lines_numeric version 1\nsize {} {}\n", SIZE.0, SIZE.1);
+	append_line_numeric(&mut text, "main", &mut capture);
+
+	let mut empty_world = lines_world(true);
+	let mut empty_capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the empty line capture does not open: {error}"))?;
+	let empty = empty_capture
+		.shoot(&mut empty_world)
+		.map_err(|error| format!("the empty line picture does not come back: {error}"))?;
+	drop(empty);
+	append_line_numeric(&mut text, "empty", &mut empty_capture);
+
+	std::fs::write(format!("{GOLDEN_DIR}/scene_lines.txt"), text)
+		.map_err(|error| format!("the line numbers write themselves: {error}"))?;
+	println!("wrote {GOLDEN_DIR}/scene_lines.png/txt");
+	Ok(())
+}
+
 /// the decal golden, cold, with exact atlas bytes beside it.
 fn write_decals(gpu: &Gpu) -> Result<(), String> {
 	let mut world = decal_world();
@@ -2875,6 +3049,9 @@ fn run() -> Result<(), String> {
 	}
 	if std::env::args().any(|argument| argument == "--sparks") {
 		return write_sparks(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--lines") {
+		return write_lines(&gpu);
 	}
 	if std::env::args().any(|argument| argument == "--lightmap") {
 		return write_lightmap(&gpu);

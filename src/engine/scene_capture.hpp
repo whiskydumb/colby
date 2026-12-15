@@ -58,6 +58,9 @@ namespace colby::engine {
 	/// one empty particle control and one mixed visible, hidden and textured particle scene.
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription sparks_scene_description(bool empty = false);
 
+	/// one empty debug-line control and one scene with ordinary, hidden, on-top and glass-covered lines.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription lines_scene_description(bool empty = false);
+
 	/// the lightmap scene: baked opaque and masked things beside moving, skipped and glass controls.
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription lightmap_scene_description();
 
@@ -119,6 +122,9 @@ namespace colby::engine {
 
 		/// the exact particle upload and draw list of the last frame, for verification harnesses only.
 		[[nodiscard]] core::Result<SparkReadback> sparks_readback() const;
+
+		/// the exact debug-line upload of the last frame, for verification harnesses only.
+		[[nodiscard]] core::Result<LinesReadback> lines_readback() const;
 
 		/// the exact lightmap table/upload state of the last frame, for verification harnesses only.
 		[[nodiscard]] core::Result<LightmapReadback> lightmap_readback() const;

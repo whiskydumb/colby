@@ -4,6 +4,7 @@
 // draw into the post chain's hdr target.
 
 #include "core/abi/camera.hpp"
+#include "core/abi/debug.hpp"
 #include "core/abi/decal.hpp"
 #include "core/abi/entity.hpp"
 #include "core/abi/material.hpp"
@@ -93,6 +94,8 @@ namespace colby::engine {
 		core::abi::Strewn strewn;
 		/// every live particle, in the exact core pool order.
 		core::abi::Sparks sparks;
+		/// the frame's live debug lines, exactly as the core debug pool scans them.
+		core::abi::debug::Debug debug;
 		/// the `r.strew` switch: off lays nothing away, but draws no copies.
 		bool strew_enabled = true;
 		core::abi::Camera camera;
@@ -240,6 +243,18 @@ namespace colby::engine {
 		std::vector<std::array<std::uint32_t, 8>> instance_words;
 	};
 
+	/// the exact debug-line upload of one frame, test-only.
+	struct LinesReadback {
+		/// how many vertices the two depth-tested runs draw before the always-run starts.
+		std::uint32_t tested_vertices = 0;
+		/// how many vertices were uploaded in total.
+		std::uint32_t total_vertices = 0;
+		/// how many vertices the never-shrinking buffer holds.
+		std::uint32_t capacity = 0;
+		/// every uploaded vertex as six exact little-endian words: position xyz, then color rgb.
+		std::vector<std::array<std::uint32_t, 6>> vertex_words;
+	};
+
 	/// the integer and bit-level lightmap state of the last frame.
 	struct LightmapReadback {
 		bool reading = false;
@@ -334,6 +349,9 @@ namespace colby::engine {
 
 		/// the exact particle upload and draw list of the last frame, for verification harnesses only.
 		[[nodiscard]] core::Result<SparkReadback> sparks_readback() const;
+
+		/// the exact debug-line upload of the last frame, for verification harnesses only.
+		[[nodiscard]] core::Result<LinesReadback> lines_readback() const;
 
 		/// the exact lightmap table/upload state of the last frame, for verification harnesses only.
 		[[nodiscard]] core::Result<LightmapReadback> lightmap_readback() const;
