@@ -142,6 +142,18 @@ impl Probes {
 
 		(self.grid.from.extend(self.grid.step).to_array(), [x, y, z, 0])
 	}
+
+	/// The source and uniform words, flattened for the golden-scene harness.
+	pub(crate) fn values(&self) -> (Option<(u32, u32)>, [u32; 2], [f32; 4], [u32; 4]) {
+		let (grid, counts) = self.words();
+		let size = if self.source.is_some() {
+			self.grid.picture().unwrap_or([0, 0])
+		} else {
+			[0, 0]
+		};
+
+		(self.source, size, grid, counts)
+	}
 }
 
 /// The entry the probes' picture takes in the frame's group.

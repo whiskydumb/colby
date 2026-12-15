@@ -9,6 +9,7 @@
 #include "core/abi/material.hpp"
 #include "core/abi/mesh.hpp"
 #include "core/abi/pose.hpp"
+#include "core/abi/probes.hpp"
 #include "core/abi/skeleton.hpp"
 #include "core/abi/strew_layout.hpp"
 #include "core/abi/texture.hpp"
@@ -73,6 +74,10 @@ namespace colby::engine {
 		core::abi::TextureId lightmap = core::abi::TextureId::NONE;
 		/// the `r.lightmap` switch; off binds the texel of nothing and hands no places out.
 		bool lightmap_enabled = true;
+		/// the world's baked probe picture and grid, or none for a world nobody baked.
+		core::abi::Probes probes{};
+		/// the `r.probes` switch; off leaves the lightmap read and binds no probe picture.
+		bool probes_enabled = true;
 		/// pose storage a harness can fill in place; used only when `pose_tables` is set.
 		core::abi::Poses pose_storage;
 		core::abi::Skeletons skeleton_storage;
@@ -248,6 +253,18 @@ namespace colby::engine {
 		std::vector<std::array<std::uint32_t, 4>> place_words;
 	};
 
+	/// the integer and bit-level probes table state of the last frame.
+	struct ProbesReadback {
+		bool reading = false;
+		std::uint32_t source_slot = UINT32_MAX;
+		std::uint32_t source_revision = 0;
+		std::uint32_t width = 0;
+		std::uint32_t height = 0;
+		std::uint32_t rebinds = 0;
+		std::array<float, 4> grid{};
+		std::array<std::uint32_t, 4> counts{};
+	};
+
 	/// the integer outputs of the gpu cover pass, read back after the synchronous frame.
 	struct CoverReadback {
 		bool ran = false;
@@ -320,6 +337,9 @@ namespace colby::engine {
 
 		/// the exact lightmap table/upload state of the last frame, for verification harnesses only.
 		[[nodiscard]] core::Result<LightmapReadback> lightmap_readback() const;
+
+		/// the exact probes table/upload state of the last frame, for verification harnesses only.
+		[[nodiscard]] ProbesReadback probes_readback() const;
 
 		struct Impl;
 

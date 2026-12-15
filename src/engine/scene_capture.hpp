@@ -61,6 +61,9 @@ namespace colby::engine {
 	/// the lightmap scene: baked opaque and masked things beside moving, skipped and glass controls.
 	[[nodiscard]] COLBY_ENGINE_API SceneDescription lightmap_scene_description();
 
+	/// the probes scene: covered and outside controls, lightmap precedence, masked, alpha and unlit controls.
+	[[nodiscard]] COLBY_ENGINE_API SceneDescription probes_scene_description();
+
 	/// a synchronous one-frame renderer of the whole hdr pipeline.
 	class COLBY_ENGINE_API SceneCapture {
 	public:
@@ -119,6 +122,9 @@ namespace colby::engine {
 
 		/// the exact lightmap table/upload state of the last frame, for verification harnesses only.
 		[[nodiscard]] core::Result<LightmapReadback> lightmap_readback() const;
+
+		/// the exact probes table/upload state of the last frame, for verification harnesses only.
+		[[nodiscard]] ProbesReadback probes_readback() const;
 
 		struct Impl;
 

@@ -1,6 +1,8 @@
 #include "engine/scene_capture.hpp"
 #include "engine/decal.hpp"
 
+#include "core/half.hpp"
+
 #include "bake/atlas.hpp"
 
 #include "core/abi/terrain.hpp"
@@ -1020,6 +1022,137 @@ namespace colby::engine {
 		return scene;
 	}
 
+	namespace {
+
+		/// the deterministic grid every probes harness probe stands on.
+		[[nodiscard]] core::abi::ProbeGrid probes_grid() {
+			return {.from = Vec3(-4.0F, -1.0F, -4.0F), .step = 2.0F, .counts = {4, 2, 4}};
+		}
+
+		/// one baked-probe picture filled through the exact grid texel layout, not hand-packed shader colors.
+		[[nodiscard]] TextureData probes_picture(const core::abi::ProbeGrid& grid) {
+			const auto size = grid.picture();
+			TextureData held;
+			if (!size) {
+				return held;
+			}
+			held.width = (*size)[0];
+			held.height = (*size)[1];
+			held.faces = 1;
+			held.texel = Texel::Rgba16Float;
+			held.levels.clear();
+			held.levels.emplace_back(static_cast<std::size_t>(held.width) * held.height * 8U, 0);
+			const std::array<float, 6> face_scale{1.0F, 0.45F, 0.8F, 0.3F, 0.6F, 0.2F};
+			const auto write = [&held](std::uint32_t column, std::uint32_t row, float red, float green, float blue) {
+				const std::size_t at = ((static_cast<std::size_t>(row) * held.width) + column) * 8U;
+				const std::array<float, 4> channels{red, green, blue, 1.0F};
+				for (std::size_t channel = 0; channel < channels.size(); ++channel) {
+					const std::uint16_t bits = core::half(channels[channel]);
+					held.levels[0][at + (channel * 2U)] = static_cast<std::uint8_t>(bits & 0xFFU);
+					held.levels[0][at + (channel * 2U) + 1U] = static_cast<std::uint8_t>(bits >> 8U);
+				}
+			};
+			for (std::uint32_t y = 0; y < grid.counts[1]; ++y) {
+				for (std::uint32_t z = 0; z < grid.counts[2]; ++z) {
+					for (std::uint32_t x = 0; x < grid.counts[0]; ++x) {
+						for (std::uint32_t face = 0; face < 6; ++face) {
+							const auto [column, row] = grid.texel({x, y, z}, face);
+							write(column, row, (0.12F + (0.07F * static_cast<float>(x))) * face_scale[face],
+								  (0.18F + (0.05F * static_cast<float>(z))) * face_scale[face],
+								  (0.25F + (0.20F * static_cast<float>(y))) * face_scale[face]);
+						}
+					}
+				}
+			}
+			return held;
+		}
+
+		[[nodiscard]] TextureData flat_lightmap_picture() {
+			TextureData held;
+			held.width = 8;
+			held.height = 8;
+			held.faces = 1;
+			held.texel = Texel::Rgba16Float;
+			held.levels.clear();
+			held.levels.emplace_back(static_cast<std::size_t>(8) * 8 * 8U, 0);
+			for (std::size_t texel = 0; texel < 64; ++texel) {
+				const std::array<float, 4> channels{0.8F, 0.25F, 0.1F, 1.0F};
+				for (std::size_t channel = 0; channel < channels.size(); ++channel) {
+					const std::uint16_t bits = core::half(channels[channel]);
+					held.levels[0][(texel * 8U) + (channel * 2U)] = static_cast<std::uint8_t>(bits & 0xFFU);
+					held.levels[0][(texel * 8U) + (channel * 2U) + 1U] = static_cast<std::uint8_t>(bits >> 8U);
+				}
+			}
+			return held;
+		}
+
+		SceneDescription probes_scene_description_impl() {
+			SceneDescription scene;
+			scene.shadows = true;
+			scene.occlusion = true;
+			scene.reflections = true;
+			scene.camera.position = Vec3(0.0F, 5.0F, 7.0F);
+			scene.camera.target = Vec3(0.0F);
+			scene.camera.up = Vec3(0.0F, 1.0F, 0.0F);
+			scene.camera.fov_y = 0.9F;
+			scene.camera.near = 0.1F;
+			scene.camera.far = 200.0F;
+			scene.light = Vec3(0.0F, 1.0F, 0.0F);
+			scene.ambient = Vec3(0.35F);
+			scene.clear = Vec3(0.0F);
+
+			const auto lightmap = scene.textures.insert("test/probes_lightmap", flat_lightmap_picture());
+			scene.lightmap = lightmap;
+			const core::abi::ProbeGrid grid = probes_grid();
+			const auto probe_texture = scene.textures.insert("test/probes", probes_picture(grid));
+			scene.probes.picture = probe_texture;
+			scene.probes.grid = grid;
+
+			Material plain = Material::DEFAULT;
+			plain.base_color = Vec3(0.8F, 0.6F, 0.4F);
+			plain.roughness = 0.8F;
+			const MaterialId plain_id = scene.materials.insert("test/probe_plain", plain);
+			Material masked = Material::DEFAULT;
+			masked.blend = Blend::Mask;
+			masked.albedo = scene.textures.insert("test/probe_cutout", cutout_texture());
+			const MaterialId masked_id = scene.materials.insert("test/probe_masked", masked);
+			Material alpha = Material::DEFAULT;
+			alpha.blend = Blend::Alpha;
+			alpha.base_color = Vec3(0.2F, 0.6F, 1.0F);
+			alpha.opacity = 0.55F;
+			const MaterialId alpha_id = scene.materials.insert("test/probe_alpha", alpha);
+			Material unlit = Material::DEFAULT;
+			unlit.unlit = true;
+			unlit.base_color = Vec3(0.2F, 0.9F, 0.3F);
+			const MaterialId unlit_id = scene.materials.insert("test/probe_unlit", unlit);
+
+			const auto add = [&scene](MaterialId material, const Vec3& position, const Vec3& scale,
+									  const Vec3& tint = Vec3(1.0F)) -> SceneEntity& {
+				Transform transform = Transform::IDENTITY;
+				transform.position = position;
+				transform.scale = scale;
+				scene.entities.push_back(SceneEntity{
+					.renderable = core::abi::Renderable::of(MeshId::CUBE, material, tint),
+					.transform = transform,
+					.hidden = false,
+				});
+				return scene.entities.back();
+			};
+			add(plain_id, Vec3(-1.5F, -0.5F, 0.0F), Vec3(3.0F, 1.0F, 6.0F));
+			add(plain_id, Vec3(6.0F, -0.5F, 0.0F), Vec3(2.0F, 1.0F, 6.0F));
+			SceneEntity& baked = add(plain_id, Vec3(-1.0F, 0.35F, -1.0F), Vec3(0.7F));
+			baked.baking.left = 0;
+			baked.baking.top = 0;
+			baked.baking.width = 8;
+			baked.baking.height = 8;
+			add(masked_id, Vec3(1.0F, 0.5F, 1.0F), Vec3(0.6F));
+			add(alpha_id, Vec3(0.0F, 1.2F, 0.0F), Vec3(1.5F, 1.0F, 0.1F));
+			add(unlit_id, Vec3(2.0F, 0.4F, -1.0F), Vec3(0.5F));
+			return scene;
+		}
+
+	} // namespace
+
 	SceneDescription lightmap_scene_description() {
 		SceneDescription scene = shadow_scene_description();
 		scene.occlusion = true;
@@ -1038,9 +1171,10 @@ namespace colby::engine {
 		Transform transform = Transform::IDENTITY;
 		transform.position = Vec3(1.2F, 0.45F, 2.2F);
 		transform.scale = Vec3(0.5F);
-		SceneEntity pane{.renderable = core::abi::Renderable::of(MeshId::CUBE, glass_id, Vec3(1.0F)),
-						 .transform = transform,
-						};
+		SceneEntity pane{
+			.renderable = core::abi::Renderable::of(MeshId::CUBE, glass_id, Vec3(1.0F)),
+			.transform = transform,
+		};
 		pane.baking.left = 1;
 		pane.baking.top = 1;
 		pane.baking.width = 2;
@@ -1061,6 +1195,10 @@ namespace colby::engine {
 			scene.lightmap = core::abi::TextureId::NONE;
 		}
 		return scene;
+	}
+
+	SceneDescription probes_scene_description() {
+		return probes_scene_description_impl();
 	}
 
 	struct SceneCapture::Impl {
@@ -1185,6 +1323,10 @@ namespace colby::engine {
 
 	core::Result<LightmapReadback> SceneCapture::lightmap_readback() const {
 		return impl_->scene->lightmap_readback();
+	}
+
+	ProbesReadback SceneCapture::probes_readback() const {
+		return impl_->scene->probes_readback();
 	}
 
 	core::Result<CapturedImage> SceneCapture::render(const SceneDescription& scene, const PostSettings& settings,

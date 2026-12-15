@@ -2335,6 +2335,19 @@ impl Scene {
 		out
 	}
 
+	/// The probes state of the last frame, flattened for the golden harness:
+	/// whether any are read, source slot/revision, exact grid corner/step f32
+	/// bits and the three counts.
+	#[must_use]
+	pub fn probes_values(&self) -> Vec<u32> {
+		let (source, size, grid, counts) = self.probes.values();
+		let (slot, revision) = source.unwrap_or((u32::MAX, 0));
+		let mut out = vec![u32::from(source.is_some()), slot, revision, size[0], size[1]];
+		out.extend(grid.map(f32::to_bits));
+		out.extend(counts[..3].iter().copied());
+		out
+	}
+
 	/// The solid and blended batches of the last frame, flattened for the
 	/// golden harness: mesh, material, level, first, count, blend row, skinned,
 	/// small and ambient row. Solids come first, then a count and the blended.

@@ -67,6 +67,7 @@ namespace colby::engine {
 		constexpr std::uint32_t STREW_UNPAINTED = 4;
 		constexpr std::uint32_t AMBIENT_SKY = 0;
 		constexpr std::uint32_t AMBIENT_LIGHTMAP = 1;
+		constexpr std::uint32_t AMBIENT_PROBES = 2;
 		constexpr std::uint32_t LIGHTMAP_PLACE_BYTES = 16;
 
 		struct CoverReach {
@@ -454,6 +455,17 @@ namespace colby::engine {
 				static_cast<float>(static_cast<double>(baking.left) / across),
 				static_cast<float>(static_cast<double>(baking.top) / down),
 			};
+		}
+
+		/// rust probes::covers: the oriented box's bounding box reaches the grid's box.
+		[[nodiscard]] bool probes_cover(const core::abi::ProbeGrid& grid, const Placed& placed) {
+			const Vec3 reach = core::detail::glam_abs(placed.edges[0]) + core::detail::glam_abs(placed.edges[1]) +
+							   core::detail::glam_abs(placed.edges[2]);
+			const Vec3 low = placed.center - reach;
+			const Vec3 high = placed.center + reach;
+			const Vec3 to = grid.to();
+			return high.x >= grid.from.x && high.y >= grid.from.y && high.z >= grid.from.z && low.x <= to.x &&
+				   low.y <= to.y && low.z <= to.z;
 		}
 
 		/// rust scene::grain: milliparts of a depth, nan as nought, with rust's
@@ -1543,6 +1555,13 @@ namespace colby::engine {
 		std::uint32_t lightmap_height = 0;
 		std::uint32_t lightmap_rebinds = 0;
 		std::vector<std::array<float, 4>> lightmap_written;
+		bool probes_reading = false;
+		std::uint32_t probes_slot = UINT32_MAX;
+		std::uint32_t probes_revision = 0;
+		std::uint32_t probes_width = 0;
+		std::uint32_t probes_height = 0;
+		std::uint32_t probes_rebinds = 0;
+		core::abi::ProbeGrid probe_grid{};
 		std::unique_ptr<shadow::Maps> maps;
 		detail::UniqueHandle<VkSampler> samplers[2];
 		detail::UniqueHandle<VkSampler> decal_sampler;
@@ -1572,6 +1591,12 @@ namespace colby::engine {
 		detail::UniqueHandle<VkPipeline> skinned_opaque_pipeline;
 		detail::UniqueHandle<VkPipeline> skinned_masked_pipeline;
 		detail::UniqueHandle<VkPipeline> skinned_blended_pipeline;
+		detail::UniqueHandle<VkPipeline> probed_pipeline;
+		detail::UniqueHandle<VkPipeline> masked_probed_pipeline;
+		detail::UniqueHandle<VkPipeline> blended_probed_pipeline;
+		detail::UniqueHandle<VkPipeline> skinned_probed_pipeline;
+		detail::UniqueHandle<VkPipeline> skinned_masked_probed_pipeline;
+		detail::UniqueHandle<VkPipeline> skinned_blended_probed_pipeline;
 		detail::UniqueHandle<VkPipeline> prepass_opaque_pipeline;
 		detail::UniqueHandle<VkPipeline> prepass_masked_pipeline;
 		detail::UniqueHandle<VkPipeline> prepass_skinned_opaque_pipeline;
@@ -2247,6 +2272,24 @@ namespace colby::engine {
 		COLBY_SCENE_TAKE(impl->masked_baked_pipeline,
 						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_masked_baked",
 									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT));
+		COLBY_SCENE_TAKE(impl->probed_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_probed",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT));
+		COLBY_SCENE_TAKE(impl->masked_probed_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_masked_probed",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT));
+		COLBY_SCENE_TAKE(impl->blended_probed_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_blended_probed",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 1, false, true));
+		COLBY_SCENE_TAKE(impl->skinned_probed_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_probed",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 1, true));
+		COLBY_SCENE_TAKE(impl->skinned_masked_probed_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_masked_probed",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 1, true));
+		COLBY_SCENE_TAKE(impl->skinned_blended_probed_pipeline,
+						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_blended_probed",
+									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 1, true, true));
 		COLBY_SCENE_TAKE(impl->prepass_opaque_pipeline,
 						 mesh_pipeline(device, impl->pipeline_layout.get(), *loaded, "fragment_prepass",
 									   VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, 2));
@@ -2803,6 +2846,39 @@ namespace colby::engine {
 			}
 		}
 
+		// the world's probes, exactly rust sync_probes: both bake switches on, a
+		// named flat picture whose upload is current, and the exact size its grid says.
+		{
+			std::optional<std::tuple<std::uint32_t, std::uint32_t, VkImageView, std::uint32_t, std::uint32_t>> picture;
+			const auto expected_size = scene.probes.grid.picture();
+			if (scene.lightmap_enabled && scene.probes_enabled && scene.probes.is_some() && expected_size) {
+				if (const auto* entry = scene.textures.get(scene.probes.picture)) {
+					const std::uint32_t slot = scene.probes.picture.index();
+					if (!entry->value().is_cube() && slot < impl.textures.size() && impl.textures[slot].view &&
+						impl.textures[slot].revision == entry->revision() &&
+						(*expected_size)[0] == entry->value().width && (*expected_size)[1] == entry->value().height) {
+						picture = std::tuple(slot, entry->revision(), impl.textures[slot].view.get(),
+											 entry->value().width, entry->value().height);
+					}
+				}
+			}
+			const std::uint32_t wanted_slot = picture ? std::get<0>(*picture) : UINT32_MAX;
+			const std::uint32_t wanted_revision = picture ? std::get<1>(*picture) : 0U;
+			impl.probe_grid = picture ? scene.probes.grid : core::abi::ProbeGrid{};
+			impl.probes_width = picture ? std::get<3>(*picture) : 0U;
+			impl.probes_height = picture ? std::get<4>(*picture) : 0U;
+			if (wanted_slot != impl.probes_slot || wanted_revision != impl.probes_revision ||
+				impl.probes_reading != picture.has_value()) {
+				vkutil::write_image_descriptor(device, impl.frame_set, 13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+											   picture ? std::get<2>(*picture) : impl.probes.view.get(),
+											   VK_NULL_HANDLE);
+				impl.probes_slot = wanted_slot;
+				impl.probes_revision = wanted_revision;
+				impl.probes_reading = picture.has_value();
+				impl.probes_rebinds += 1;
+			}
+		}
+
 		// particles lay out after the picture table exactly as rust's sync_tables does.
 		if (auto uploaded_sparks = spark_upload(impl, scene); !uploaded_sparks) {
 			return std::unexpected(uploaded_sparks.error());
@@ -3031,6 +3107,13 @@ namespace colby::engine {
 		globals.forward[0] = forward.x;
 		globals.forward[1] = forward.y;
 		globals.forward[2] = forward.z;
+		globals.probe_grid[0] = impl.probe_grid.from.x;
+		globals.probe_grid[1] = impl.probe_grid.from.y;
+		globals.probe_grid[2] = impl.probe_grid.from.z;
+		globals.probe_grid[3] = impl.probe_grid.step;
+		globals.probe_counts[0] = impl.probe_grid.counts[0];
+		globals.probe_counts[1] = impl.probe_grid.counts[1];
+		globals.probe_counts[2] = impl.probe_grid.counts[2];
 
 		// the lamp array, nearest first, and the local tiles handed out in that
 		// order. the uniforms always hold finite dark lamps and identity views:
@@ -3377,7 +3460,7 @@ namespace colby::engine {
 						.level = level,
 						.material = drawing.built.material,
 						.masked = drawing.built.masked(),
-						.probed = false,
+						.probed = drawing.built.lit() && impl.probes_reading && probes_cover(impl.probe_grid, placed),
 						.first = patch.first,
 						.count = count,
 					};
@@ -3521,6 +3604,10 @@ namespace colby::engine {
 					placement.skin[3] = place_index;
 					ambient = AMBIENT_LIGHTMAP;
 				}
+			}
+			if (ambient != AMBIENT_LIGHTMAP && !surface.unlit && impl.probes_reading &&
+				probes_cover(impl.probe_grid, placed)) {
+				ambient = AMBIENT_PROBES;
 			}
 			staged.push_back(placement);
 			staged_boxes.push_back(placed);
@@ -4239,7 +4326,11 @@ namespace colby::engine {
 				const GpuMaterial& material = impl.materials[run.material];
 				VkPipeline pipeline = VK_NULL_HANDLE;
 				if (kind == 0) {
-					pipeline = run.masked ? impl.masked_pipeline.get() : impl.opaque_pipeline.get();
+					if (run.probed) {
+						pipeline = run.masked ? impl.masked_probed_pipeline.get() : impl.probed_pipeline.get();
+					} else {
+						pipeline = run.masked ? impl.masked_pipeline.get() : impl.opaque_pipeline.get();
+					}
 				} else if (kind == 1) {
 					pipeline = run.masked ? impl.prepass_masked_pipeline.get() : impl.prepass_opaque_pipeline.get();
 				} else {
@@ -4410,6 +4501,19 @@ namespace colby::engine {
 			impl.maps->record_sample_transition(impl.command);
 		}
 		const auto main_pipeline_of = [&](const Batch& batch, const GpuMesh& mesh) {
+			if (batch.ambient == AMBIENT_PROBES) {
+				if (mesh.skinned()) {
+					if (batch.blend == Blend::Alpha) {
+						return impl.skinned_blended_probed_pipeline.get();
+					}
+					return batch.blend == Blend::Mask ? impl.skinned_masked_probed_pipeline.get() :
+														impl.skinned_probed_pipeline.get();
+				}
+				if (batch.blend == Blend::Alpha) {
+					return impl.blended_probed_pipeline.get();
+				}
+				return batch.blend == Blend::Mask ? impl.masked_probed_pipeline.get() : impl.probed_pipeline.get();
+			}
 			if (mesh.skinned()) {
 				if (batch.blend == Blend::Alpha) {
 					return impl.skinned_blended_pipeline.get();
@@ -5095,6 +5199,20 @@ namespace colby::engine {
 			}
 			out.place_words.push_back(place);
 		}
+		return out;
+	}
+
+	ProbesReadback SceneRenderer::probes_readback() const {
+		const Impl& impl = *impl_;
+		ProbesReadback out{};
+		out.reading = impl.probes_reading;
+		out.source_slot = impl.probes_slot;
+		out.source_revision = impl.probes_revision;
+		out.width = impl.probes_width;
+		out.height = impl.probes_height;
+		out.rebinds = impl.probes_rebinds;
+		out.grid = {impl.probe_grid.from.x, impl.probe_grid.from.y, impl.probe_grid.from.z, impl.probe_grid.step};
+		out.counts = {impl.probe_grid.counts[0], impl.probe_grid.counts[1], impl.probe_grid.counts[2], 0};
 		return out;
 	}
 

@@ -391,6 +391,18 @@ float3 fresnel_schlick(float view_dot_half, float3 f0) {
 	return f0 + (float3(1.0, 1.0, 1.0) - f0) * pow(clamp(1.0 - view_dot_half, 0.0, 1.0), 5.0);
 }
 
+// what the environment sends back along one direction, at one roughness.
+// level nought is the cube itself and the last level is the hemisphere averaged.
+float3 reflected_radiance(float3 way, float roughness) {
+	float last = max(globals.sky_horizon.w - 1.0, 0.0);
+	return environment.SampleLevel(environment_sampler, way, clamp(roughness, 0.0, 1.0) * last).rgb;
+}
+
+// the diffuse half of that answer, along the normal.
+float3 ambient_radiance(float3 way) {
+	return reflected_radiance(way, 1.0);
+}
+
 // the lobe integrated over the hemisphere, read out of the split-sum table.
 float3 ambient_brdf(float normal_dot_view, float3 f0, float roughness) {
 	float2 asked = float2(clamp(normal_dot_view, 0.0, 1.0), clamp(roughness, 0.0, 1.0));
@@ -765,6 +777,41 @@ Surface surface_at(VertexOutput input, float4 sampled) {
 	return surface;
 }
 
+// one face of the probes round a point, between the two grid layers it stands
+// between. coordinates are texel middles divided by the flat picture's size.
+float3 probe_face(float3 held, float face, float2 layers, float up) {
+	float3 counts = float3(globals.probe_counts.xyz);
+	float2 size = float2(6.0 * counts.x, counts.y * counts.z);
+	float column = face * counts.x + held.x + 0.5;
+	float2 below = float2(column, layers.x * counts.z + held.z + 0.5) / size;
+	float2 above = float2(column, layers.y * counts.z + held.z + 0.5) / size;
+	float3 low = probe_light.SampleLevel(lightmap_sampler, below, 0.0).rgb;
+	float3 high = probe_light.SampleLevel(lightmap_sampler, above, 0.0).rgb;
+	return low + (high - low) * up;
+}
+
+// what the probes round a point send it along a normal: the three half-spaces
+// the normal leans into, weighted by the squares of the normal's parts.
+float3 probed_radiance(float3 at, float3 normal) {
+	float3 counts = float3(globals.probe_counts.xyz);
+	float3 cells = (at - globals.probe_grid.xyz) / globals.probe_grid.w;
+	if (any(cells < float3(0.0, 0.0, 0.0)) || any(cells > counts)) {
+		if (globals.sky_horizon.w > 0.5) {
+			return ambient_radiance(normal);
+		}
+		return globals.ambient.rgb;
+	}
+	float3 held = clamp(cells - 0.5, float3(0.0, 0.0, 0.0), counts - 1.0);
+	float lower = floor(held.y);
+	float2 layers = float2(lower, min(lower + 1.0, counts.y - 1.0));
+	float up = held.y - lower;
+	float3 squared = normal * normal;
+	float3 across = probe_face(held, normal.x < 0.0 ? 1.0 : 0.0, layers, up);
+	float3 along = probe_face(held, normal.y < 0.0 ? 3.0 : 2.0, layers, up);
+	float3 deep = probe_face(held, normal.z < 0.0 ? 5.0 : 4.0, layers, up);
+	return across * squared.x + along * squared.y + deep * squared.z;
+}
+
 // how much light one point of a surface sends one way.
 float3 lit_at(
 	Surface surface,
@@ -818,8 +865,9 @@ float3 lit_at(
 	if (globals.sky_horizon.w > 0.5) {
 		float3 reflected = reflect(-towards_eye, normal);
 
-		indirect = float3(0.0, 0.0, 0.0);
-		stand_in = float3(0.0, 0.0, 0.0);
+		indirect = ambient_radiance(normal) * indirect_diffuse
+			+ reflected_radiance(reflected, roughness) * ambient_specular;
+		stand_in = reflected_radiance(reflected, roughness);
 	} else {
 		indirect = globals.ambient.rgb * (indirect_diffuse + ambient_specular);
 		stand_in = globals.ambient.rgb;
@@ -827,6 +875,9 @@ float3 lit_at(
 
 	if (baked.a > 0.5) {
 		indirect = baked.rgb * indirect_diffuse + stand_in * ambient_specular;
+	}
+	if (baked.a > 1.5) {
+		indirect = probed_radiance(world_position, normal) * indirect_diffuse + stand_in * ambient_specular;
 	}
 
 	float open = min(lit, surface.occlusion);
@@ -881,6 +932,12 @@ float3 shade_baked(VertexOutput input, float4 sampled, float lit, float4 found) 
 	return shaded(input, sampled, lit, found, baked_at(input));
 }
 
+static const float4 PROBED = float4(0.0, 0.0, 0.0, 2.0);
+
+float3 shade_probed(VertexOutput input, float4 sampled, float lit, float4 found) {
+	return shaded(input, sampled, lit, found, PROBED);
+}
+
 [shader("fragment")]
 float4 fragment_main(VertexOutput input) : SV_Target {
 	float4 sampled = albedo.Sample(surface_sampler, input.uv);
@@ -919,6 +976,32 @@ float4 fragment_masked_baked(VertexOutput input) : SV_Target {
 	}
 
 	return float4(shade_baked(input, sampled, lit, found_at(input.clip_position.xy)), 1.0);
+}
+
+[shader("fragment")]
+float4 fragment_probed(VertexOutput input) : SV_Target {
+	float4 sampled = albedo.Sample(surface_sampler, input.uv);
+
+	return float4(shade_probed(input, sampled, seen(input), found_at(input.clip_position.xy)), 1.0);
+}
+
+[shader("fragment")]
+float4 fragment_masked_probed(VertexOutput input) : SV_Target {
+	float4 sampled = albedo.Sample(surface_sampler, input.uv);
+	float lit = seen(input);
+	if (sampled.a * input.paint_alpha < MASK_CUTOFF) {
+		discard;
+	}
+
+	return float4(shade_probed(input, sampled, lit, found_at(input.clip_position.xy)), 1.0);
+}
+
+[shader("fragment")]
+float4 fragment_blended_probed(VertexOutput input) : SV_Target {
+	float4 sampled = albedo.Sample(surface_sampler, input.uv);
+	float3 color = shade_probed(input, sampled, 1.0, float4(0.0, 0.0, 0.0, 0.0));
+	float alpha = sampled.a * input.paint_alpha * input.tint.a;
+	return float4(color, alpha);
 }
 
 [shader("fragment")]

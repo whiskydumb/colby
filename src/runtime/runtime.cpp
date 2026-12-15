@@ -67,6 +67,7 @@ namespace colby::runtime {
 		constexpr std::string_view STREW_DIFF_FLAG = "--strew-diff";
 		constexpr std::string_view SPARKS_DIFF_FLAG = "--sparks-diff";
 		constexpr std::string_view LIGHTMAP_DIFF_FLAG = "--lightmap-diff";
+		constexpr std::string_view PROBES_DIFF_FLAG = "--probes-diff";
 		constexpr std::string_view STEPS_FLAG = "--steps";
 
 		struct Options {
@@ -90,6 +91,7 @@ namespace colby::runtime {
 			bool strew_diff = false;
 			bool sparks_diff = false;
 			bool lightmap_diff = false;
+			bool probes_diff = false;
 			bool steps_mode = false;
 			std::uint32_t steps = 0;
 		};
@@ -204,6 +206,11 @@ namespace colby::runtime {
 
 				if (word == LIGHTMAP_DIFF_FLAG) {
 					options.lightmap_diff = true;
+					continue;
+				}
+
+				if (word == PROBES_DIFF_FLAG) {
+					options.probes_diff = true;
 					continue;
 				}
 
@@ -1914,6 +1921,85 @@ namespace colby::runtime {
 			return {};
 		}
 
+		void append_probes_numeric(std::string& numeric, std::string_view label, const engine::ProbesReadback& probes,
+								   const engine::SceneDrawReadback& draw) {
+			numeric +=
+				std::format("{} reading {} slot {} revision {} width {} height {}\n", label, probes.reading ? 1U : 0U,
+							probes.source_slot, probes.source_revision, probes.width, probes.height);
+			const auto bits = [](float value) {
+				return std::bit_cast<std::uint32_t>(value);
+			};
+			numeric += std::format("{}_grid {:x} {:x} {:x} {:x} counts {} {} {}\n", label, bits(probes.grid[0]),
+								   bits(probes.grid[1]), bits(probes.grid[2]), bits(probes.grid[3]), probes.counts[0],
+								   probes.counts[1], probes.counts[2]);
+			const auto append_batches = [&numeric, label](std::string_view count_kind, std::string_view entry_kind,
+														  const auto& batches) {
+				numeric += std::format("{}_{}_batches {}\n", label, count_kind, batches.size());
+				for (std::size_t index = 0; index < batches.size(); ++index) {
+					const auto& batch = batches[index];
+					numeric += std::format("{}_{} {} mesh {} material {} level {} first {} count {} blend {} skinned "
+										   "{} small {} ambient {}\n",
+										   label, entry_kind, index, batch.mesh, batch.material,
+										   static_cast<std::uint32_t>(batch.level), batch.first, batch.count,
+										   static_cast<std::uint32_t>(batch.blend), batch.skinned ? 1U : 0U,
+										   batch.small ? 1U : 0U, batch.ambient);
+				}
+			};
+			append_batches("solid", "batch", draw.solid);
+			append_batches("blended", "blended_batch", draw.blended);
+		}
+
+		[[nodiscard]] core::Result<> probes_diff() {
+			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!opened) {
+				return std::unexpected(opened.error());
+			}
+			COLBY_DEFER(SDL_Quit());
+			const engine::SceneDescription scene = engine::probes_scene_description();
+			auto actual = opened->capture->render(scene, numeric_post(), 0.0F);
+			if (!actual) {
+				return std::unexpected(actual.error());
+			}
+			std::string numeric =
+				std::format("scene_probes_numeric version 1\nsize 1280 720\nentities {}\n", scene.entities.size());
+			for (std::size_t index = 0; index < scene.entities.size(); ++index) {
+				const auto& baking = scene.entities[index].baking;
+				numeric += std::format("entity {} baking {} {} {} {} {}\n", index, baking.skip, baking.left, baking.top,
+									   baking.width, baking.height);
+			}
+			append_probes_numeric(numeric, "main", opened->capture->probes_readback(),
+								  opened->capture->draw_readback());
+			auto off_capture = create_numeric_capture(*opened->gpu, WINDOW_WIDTH, WINDOW_HEIGHT);
+			if (!off_capture) {
+				return std::unexpected(off_capture.error());
+			}
+			engine::SceneDescription off_scene = scene;
+			off_scene.probes_enabled = false;
+			auto off_picture = (*off_capture)->render(off_scene, numeric_post(), 0.0F);
+			if (!off_picture) {
+				return std::unexpected(off_picture.error());
+			}
+			append_probes_numeric(numeric, "off", (*off_capture)->probes_readback(), (*off_capture)->draw_readback());
+			if (const auto checked = exact_numeric_text(std::filesystem::path("tests") / "golden" / "scene_probes.txt",
+														numeric, "probes");
+				!checked) {
+				return std::unexpected(checked.error());
+			}
+			auto expected = read_golden(std::filesystem::path("tests") / "golden" / "scene_probes.png");
+			if (!expected) {
+				return std::unexpected(expected.error());
+			}
+			if (const auto diffed = finish_picture_diff(*expected, *actual, "scene_probes_actual.png",
+														"scene_probes_diff.png", "probes");
+				!diffed) {
+				return std::unexpected(diffed.error());
+			}
+			if (engine::Gpu::validation_problems() != 0) {
+				return std::unexpected(core::Error::graphics("vulkan validation reported warnings or errors"));
+			}
+			return {};
+		}
+
 		[[nodiscard]] core::Result<> strew_diff() {
 			auto opened = open_numeric_capture(WINDOW_WIDTH, WINDOW_HEIGHT);
 			if (!opened) {
@@ -2044,6 +2130,9 @@ namespace colby::runtime {
 		}
 		if (options.lightmap_diff) {
 			return lightmap_diff();
+		}
+		if (options.probes_diff) {
+			return probes_diff();
 		}
 
 		if (options.steps_mode) {

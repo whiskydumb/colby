@@ -1,0 +1,28 @@
+scene_probes_numeric version 1
+size 1280 720
+entities 6
+entity 0 baking 0 0 0 0 0
+entity 1 baking 0 0 0 0 0
+entity 2 baking 0 0 0 8 8
+entity 3 baking 0 0 0 0 0
+entity 4 baking 0 0 0 0 0
+entity 5 baking 0 0 0 0 0
+main reading 1 slot 4 revision 0 width 24 height 8
+main_grid c0800000 bf800000 c0800000 40000000 counts 4 2 4
+main_solid_batches 5
+main_batch 0 mesh 1 material 3 level 0 first 0 count 1 blend 0 skinned 0 small 0 ambient 0
+main_batch 1 mesh 1 material 3 level 0 first 1 count 1 blend 0 skinned 0 small 0 ambient 1
+main_batch 2 mesh 1 material 3 level 0 first 2 count 1 blend 0 skinned 0 small 0 ambient 2
+main_batch 3 mesh 1 material 4 level 0 first 3 count 1 blend 1 skinned 0 small 0 ambient 2
+main_batch 4 mesh 1 material 6 level 0 first 4 count 1 blend 0 skinned 0 small 0 ambient 0
+main_blended_batches 1
+main_blended_batch 0 mesh 1 material 5 level 0 first 5 count 1 blend 2 skinned 0 small 0 ambient 2
+off reading 0 slot 4294967295 revision 0 width 0 height 0
+off_grid 0 0 0 0 counts 0 0 0
+off_solid_batches 4
+off_batch 0 mesh 1 material 3 level 0 first 0 count 2 blend 0 skinned 0 small 0 ambient 0
+off_batch 1 mesh 1 material 3 level 0 first 2 count 1 blend 0 skinned 0 small 0 ambient 1
+off_batch 2 mesh 1 material 4 level 0 first 3 count 1 blend 1 skinned 0 small 0 ambient 0
+off_batch 3 mesh 1 material 6 level 0 first 4 count 1 blend 0 skinned 0 small 0 ambient 0
+off_blended_batches 1
+off_blended_batch 0 mesh 1 material 5 level 0 first 5 count 1 blend 2 skinned 0 small 0 ambient 0

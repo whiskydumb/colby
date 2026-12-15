@@ -21,8 +21,8 @@ use colby_bake::{atlas::Atlas, scene::Scene as BakeScene};
 use colby_core::{
 	abi::{
 		BAKING, Baking, Decal, Emitter, EmitterKind, Light, LightKind, Material, MeshData,
-		MeshId, Pose, Renderable, STREWING, SkinVertex, Spark, SparkBlend, Strewing, Terrain,
-		Texel, TextureData, TextureId, Transform, World,
+		MeshId, Pose, Post, Renderable, STREWING, SkinVertex, Spark, SparkBlend, Strewing,
+		Terrain, Texel, TextureData, TextureId, Transform, World,
 		cvar::Value,
 		material::{Blend, MaterialId},
 		mesh,
@@ -2365,6 +2365,259 @@ fn write_lightmap(gpu: &Gpu) -> Result<(), String> {
 	Ok(())
 }
 
+/// The deterministic synthetic probes picture, laid out through Grid::texel
+/// exactly.
+fn probes_picture(grid: colby_core::abi::probes::Grid) -> TextureData {
+	let [width, height] = grid
+		.picture()
+		.expect("the harness grid fits a picture");
+	let mut bytes = vec![0; usize::try_from(width * height).expect("small") * 8];
+	let scale = [1.0, 0.45, 0.8, 0.3, 0.6, 0.2];
+	for y in 0..grid.counts[1] {
+		for z in 0..grid.counts[2] {
+			for x in 0..grid.counts[0] {
+				for face in 0..6 {
+					let [column, row] = grid.texel([x, y, z], face);
+					let at = usize::try_from(row * width + column).expect("small") * 8;
+					let face_scale = scale[usize::try_from(face).expect("six")];
+					let channels = [
+						(0.12 + 0.07 * x as f32) * face_scale,
+						(0.18 + 0.05 * z as f32) * face_scale,
+						(0.25 + 0.20 * y as f32) * face_scale,
+						1.0,
+					];
+					for (channel, value) in channels.iter().enumerate() {
+						bytes[at + channel * 2..at + channel * 2 + 2]
+							.copy_from_slice(&half(*value).to_le_bytes());
+					}
+				}
+			}
+		}
+	}
+	TextureData {
+		width,
+		height,
+		faces: 1,
+		texel: Texel::Rgba16Float,
+		levels: vec![bytes],
+	}
+}
+
+fn flat_lightmap_picture() -> TextureData {
+	let bytes = std::iter::repeat_n([0.8_f32, 0.25, 0.1, 1.0], 64)
+		.flatten()
+		.flat_map(|value| half(value).to_le_bytes())
+		.collect();
+	TextureData {
+		width: 8,
+		height: 8,
+		faces: 1,
+		texel: Texel::Rgba16Float,
+		levels: vec![bytes],
+	}
+}
+
+/// The probes golden world: covered/outside controls with one material, exact
+/// lightmap precedence, masked, alpha and unlit controls.
+fn probes_world() -> World {
+	let mut world = World::new();
+	world.post = Post {
+		tonemap: ToneMap::None,
+		auto_exposure: false,
+		exposure: 1.0,
+		..Post::DEFAULT
+	};
+	world.camera.position = Vec3::new(0.0, 5.0, 7.0);
+	world.camera.target = Vec3::ZERO;
+	world.camera.fov_y = 0.9;
+	world.light = Vec3::Y;
+	world.cvars.var("r.probes", Value::Bool(true), "");
+	// multisampling is the one renderer feature this harness's comparison does
+	// not port; shadows, occlusion, reflections and cover stay at their shipping
+	// defaults.
+	world.cvars.var("r.msaa", Value::Float(4.0), "");
+	assert!(world.cvars.set("r.msaa", "1"), "r.msaa takes 1");
+	world.ambient = Vec3::splat(0.35);
+	world.clear = Vec3::ZERO;
+	world.sky = colby_core::abi::Sky::NONE;
+	let lightmap = world
+		.textures
+		.insert("test/probes_lightmap", flat_lightmap_picture());
+	world.lightmap = lightmap;
+	let grid = colby_core::abi::probes::Grid {
+		from: Vec3::new(-4.0, -1.0, -4.0),
+		step: 2.0,
+		counts: [4, 2, 4],
+	};
+	let picture = world
+		.textures
+		.insert("test/probes", probes_picture(grid));
+	world.probes = colby_core::abi::Probes { picture, grid };
+	let plain = world
+		.materials
+		.insert("test/probe_plain", Material {
+			base_color: Vec3::new(0.8, 0.6, 0.4),
+			roughness: 0.8,
+			..Material::DEFAULT
+		});
+	let cutout_texture = world
+		.textures
+		.insert("test/probe_cutout", cutout_texture());
+	let masked = world
+		.materials
+		.insert("test/probe_masked", Material {
+			blend: Blend::Mask,
+			albedo: cutout_texture,
+			..Material::DEFAULT
+		});
+	let alpha = world
+		.materials
+		.insert("test/probe_alpha", Material {
+			blend: Blend::Alpha,
+			base_color: Vec3::new(0.2, 0.6, 1.0),
+			opacity: 0.55,
+			..Material::DEFAULT
+		});
+	let unlit = world
+		.materials
+		.insert("test/probe_unlit", Material {
+			unlit: true,
+			base_color: Vec3::new(0.2, 0.9, 0.3),
+			..Material::DEFAULT
+		});
+	let add = |world: &mut World, material, position, scale| {
+		let id = world.entities.spawn_at(Transform {
+			position,
+			rotation: Quat::IDENTITY,
+			scale,
+		});
+		world
+			.entities
+			.set_renderable(id, Renderable::of(MeshId::CUBE, material, Vec3::ONE));
+		id
+	};
+	add(&mut world, plain, Vec3::new(-1.5, -0.5, 0.0), Vec3::new(3.0, 1.0, 6.0));
+	add(&mut world, plain, Vec3::new(6.0, -0.5, 0.0), Vec3::new(2.0, 1.0, 6.0));
+	let baked = add(&mut world, plain, Vec3::new(-1.0, 0.35, -1.0), Vec3::splat(0.7));
+	{
+		let baking = world
+			.entities
+			.record_mut(&BAKING, baked)
+			.expect("the baking record exists");
+		baking.left = 0;
+		baking.top = 0;
+		baking.width = 8;
+		baking.height = 8;
+	}
+	add(&mut world, masked, Vec3::new(1.0, 0.5, 1.0), Vec3::splat(0.6));
+	add(&mut world, alpha, Vec3::new(0.0, 1.2, 0.0), Vec3::new(1.5, 1.0, 0.1));
+	add(&mut world, unlit, Vec3::new(2.0, 0.4, -1.0), Vec3::splat(0.5));
+	world
+}
+
+fn append_probes_numbers(text: &mut String, label: &str, scene: &colby_engine::Scene) {
+	let probes = scene.probes_values();
+	writeln!(
+		text,
+		"{label} reading {} slot {} revision {} width {} height {}",
+		probes[0], probes[1], probes[2], probes[3], probes[4]
+	)
+	.expect("write");
+	writeln!(
+		text,
+		"{label}_grid {:x} {:x} {:x} {:x} counts {} {} {}",
+		probes[5], probes[6], probes[7], probes[8], probes[9], probes[10], probes[11]
+	)
+	.expect("write");
+	let batches = scene.scene_batch_values();
+	let solids = usize::try_from(batches[0]).unwrap_or(0);
+	writeln!(text, "{label}_solid_batches {solids}").expect("write");
+	for index in 0..solids {
+		let at = 1 + index * 9;
+		writeln!(
+			text,
+			"{label}_batch {index} mesh {} material {} level {} first {} count {} blend {} \
+			 skinned {} small {} ambient {}",
+			batches[at],
+			batches[at + 1],
+			batches[at + 2],
+			batches[at + 3],
+			batches[at + 4],
+			batches[at + 5],
+			batches[at + 6],
+			batches[at + 7],
+			batches[at + 8]
+		)
+		.expect("write");
+	}
+	let blended_at = 1 + solids * 9;
+	let blended = usize::try_from(batches[blended_at]).unwrap_or(0);
+	writeln!(text, "{label}_blended_batches {blended}").expect("write");
+	for index in 0..blended {
+		let at = blended_at + 1 + index * 9;
+		writeln!(
+			text,
+			"{label}_blended_batch {index} mesh {} material {} level {} first {} count {} blend \
+			 {} skinned {} small {} ambient {}",
+			batches[at],
+			batches[at + 1],
+			batches[at + 2],
+			batches[at + 3],
+			batches[at + 4],
+			batches[at + 5],
+			batches[at + 6],
+			batches[at + 7],
+			batches[at + 8]
+		)
+		.expect("write");
+	}
+}
+
+fn write_probes(gpu: &Gpu) -> Result<(), String> {
+	let mut world = probes_world();
+	let mut capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the probes capture does not open: {error}"))?;
+	let image = capture
+		.shoot(&mut world)
+		.map_err(|error| format!("the probes picture does not come back: {error}"))?;
+	image
+		.write_png(Path::new(&format!("{GOLDEN_DIR}/scene_probes.png")))
+		.map_err(|error| format!("the probes picture is not written: {error}"))?;
+	let entities: Vec<_> = world.entities.iter().map(|(id, ..)| id).collect();
+	let mut text = format!(
+		"scene_probes_numeric version 1\nsize {} {}\nentities {}\n",
+		SIZE.0,
+		SIZE.1,
+		entities.len()
+	);
+	for (index, id) in entities.iter().enumerate() {
+		let baking = world
+			.entities
+			.record(&BAKING, *id)
+			.copied()
+			.unwrap_or(Baking::NONE);
+		writeln!(
+			text,
+			"entity {index} baking {} {} {} {} {}",
+			baking.skip, baking.left, baking.top, baking.width, baking.height
+		)
+		.expect("write");
+	}
+	append_probes_numbers(&mut text, "main", capture.scene_mut());
+	let mut off_world = probes_world();
+	assert!(off_world.cvars.set("r.probes", "false"), "r.probes takes false");
+	let mut off_capture = Capture::new(gpu, SIZE.0, SIZE.1)
+		.map_err(|error| format!("the probes control capture does not open: {error}"))?;
+	let _ = off_capture
+		.shoot(&mut off_world)
+		.map_err(|error| format!("the probes control picture does not come back: {error}"))?;
+	append_probes_numbers(&mut text, "off", off_capture.scene_mut());
+	std::fs::write(format!("{GOLDEN_DIR}/scene_probes.txt"), text)
+		.map_err(|error| format!("the probes numbers write themselves: {error}"))?;
+	println!("wrote {GOLDEN_DIR}/scene_probes.png and scene_probes.txt");
+	Ok(())
+}
+
 /// The materials and geometry golden, cold.
 fn write_pbr(gpu: &Gpu) -> Result<(), String> {
 	let (mut world, ids) = golden_world();
@@ -2625,6 +2878,9 @@ fn run() -> Result<(), String> {
 	}
 	if std::env::args().any(|argument| argument == "--lightmap") {
 		return write_lightmap(&gpu);
+	}
+	if std::env::args().any(|argument| argument == "--probes") {
+		return write_probes(&gpu);
 	}
 	write_pbr(&gpu)?;
 	write_shadows(&gpu)?;
