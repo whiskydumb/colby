@@ -35,6 +35,7 @@ add_library(
 		abi/mesh.cpp
 		abi/mesh_file.cpp
 		abi/names.cpp
+		abi/navmesh.cpp
 		abi/physics.cpp
 		abi/pose.cpp
 		abi/record.cpp
