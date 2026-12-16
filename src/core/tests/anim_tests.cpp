@@ -1,4 +1,5 @@
 #include "core/abi/anim.hpp"
+#include "core/abi/character.hpp"
 #include "core/abi/net.hpp"
 #include "core/abi/world.hpp"
 #include "core/math.hpp"
@@ -1043,62 +1044,6 @@ namespace colby::core::abi {
 		world.poses.despawn(pose);
 		CHECK(world.travel(pose, tree) == Travel::NONE);
 	}
-
-	namespace {
-		struct Motion {
-			Vec3 position = Vec3(0.0F);
-			Vec3 velocity = Vec3(0.0F);
-			Vec3 extents = Vec3(0.0F);
-			float dt = 0.0F;
-
-			[[nodiscard]] static Motion create(const Vec3& position, const Vec3& velocity, const Vec3& extents,
-											   float dt) {
-				return Motion{.position = position, .velocity = velocity, .extents = extents, .dt = dt};
-			}
-		};
-
-		struct Moved {
-			Vec3 position = Vec3(0.0F);
-			Vec3 velocity = Vec3(0.0F);
-
-			[[nodiscard]] static Moved none(const Motion& motion) {
-				return Moved{.position = motion.position, .velocity = motion.velocity};
-			}
-		};
-
-		[[nodiscard]] Moved move_and_slide(const Motion& motion) {
-			// the replay test's world uses the physics stub, where every sweep is
-			// a miss. in that case slide's exact arithmetic is the one move below.
-			return Moved{.position = motion.position + motion.velocity * motion.dt, .velocity = motion.velocity};
-		}
-
-		template <class Wish>
-		[[nodiscard]] Moved replay([[maybe_unused]] const World& world, const Motion& start, std::uint64_t since,
-								   const std::vector<net::Command>& commands, Wish wish) {
-			Motion motion = start;
-			std::optional<Moved> before;
-			std::uint64_t previous = since;
-			for (const net::Command& command : commands) {
-				const std::uint64_t difference = command.step > previous ? command.step - previous : 0;
-				std::uint16_t span = 12U;
-				if (difference < 1U) {
-					span = 1U;
-				} else if (difference <= 12U) {
-					span = static_cast<std::uint16_t>(difference);
-				}
-				motion.dt = start.dt * static_cast<float>(span);
-				if (before.has_value()) {
-					motion.velocity = before->velocity;
-				}
-				wish(command, before.has_value() ? &*before : nullptr, motion);
-				const Moved moved = move_and_slide(motion);
-				motion.position = moved.position;
-				before = moved;
-				previous = std::max(previous, command.step);
-			}
-			return before.value_or(Moved::none(start));
-		}
-	} // namespace
 
 	TEST_CASE("a_prediction_replaying_its_commands_twice_is_carried_the_same_way_twice") {
 		World world;

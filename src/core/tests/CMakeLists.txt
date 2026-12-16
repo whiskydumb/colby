@@ -5,6 +5,7 @@ colby_add_doctest(
 	abi_tests.cpp
 	anim_tests.cpp
 	camera_tests.cpp
+	character_tests.cpp
 	console_tests.cpp
 	cvar_tests.cpp
 	input_tests.cpp

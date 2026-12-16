@@ -23,6 +23,7 @@ add_library(
 	SHARED
 		abi/anim.cpp
 		abi/camera.cpp
+		abi/character.cpp
 		abi/console.cpp
 		abi/cvar.cpp
 		abi/debug.cpp
