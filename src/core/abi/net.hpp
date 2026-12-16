@@ -1,8 +1,7 @@
 #pragma once
 
-// the small identity half of the networking vocabulary that the console ABI
-// already needs. commands, roles and the ring of per-peer input are deferred
-// with the transport itself.
+// the small identity and command half of the networking vocabulary. the ring
+// of per-peer input is deferred with the transport itself.
 
 #include "core/math.hpp"
 
@@ -77,6 +76,30 @@ namespace colby::core::abi::net {
 		}
 		return Role::SimulatedProxy;
 	}
+
+	/// one step of input as it crosses the wire.
+	struct Command {
+		/// which step the client believed the world was on when it made this.
+		std::uint64_t step = 0;
+		/// which command of this peer's this is, counting from one.
+		std::uint32_t number = 0;
+		/// what was held down, in whatever bits the game gave meaning to.
+		std::uint32_t buttons = 0;
+		/// which way the person was looking about the vertical, in radians.
+		float yaw = 0.0F;
+		/// and how far up or down, in radians.
+		float pitch = 0.0F;
+
+		/// whether this names a command at all.
+		[[nodiscard]] constexpr bool is_some() const {
+			return number != 0U;
+		}
+
+		[[nodiscard]] bool operator==(const Command&) const = default;
+	};
+
+	static_assert(sizeof(Command) == 24, "a command is twenty-four bytes and no more");
+	static_assert(alignof(Command) == 8, "a command is aligned like the step it starts with");
 
 	/// a ray from a point, along a direction.
 	struct Aim {

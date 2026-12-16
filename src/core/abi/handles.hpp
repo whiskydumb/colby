@@ -141,6 +141,7 @@ namespace colby::core::abi {
 	struct MaterialTag;
 	struct TextureTag;
 	struct SkeletonTag;
+	struct ClipTag;
 
 	/// a handle to a mesh in the mesh registry.
 	using MeshId = RegistryHandle<MeshTag>;
@@ -154,6 +155,9 @@ namespace colby::core::abi {
 	/// a handle to a skeleton in the skeleton registry.
 	using SkeletonId = RegistryHandle<SkeletonTag>;
 
+	/// a handle to an animation clip in the clip registry.
+	using ClipId = RegistryHandle<ClipTag>;
+
 	static_assert(sizeof(EntityId) == 8);
 	static_assert(sizeof(BodyId) == 8);
 	static_assert(sizeof(JointId) == 8);
@@ -162,6 +166,7 @@ namespace colby::core::abi {
 	static_assert(sizeof(MaterialId) == 4);
 	static_assert(sizeof(TextureId) == 4);
 	static_assert(sizeof(SkeletonId) == 4);
+	static_assert(sizeof(ClipId) == 4);
 	static_assert(std::is_trivially_copyable_v<EntityId>);
 	static_assert(std::is_trivially_copyable_v<BodyId>);
 	static_assert(std::is_trivially_copyable_v<JointId>);
@@ -170,6 +175,7 @@ namespace colby::core::abi {
 	static_assert(std::is_trivially_copyable_v<MaterialId>);
 	static_assert(std::is_trivially_copyable_v<TextureId>);
 	static_assert(std::is_trivially_copyable_v<SkeletonId>);
+	static_assert(std::is_trivially_copyable_v<ClipId>);
 	static_assert(std::is_standard_layout_v<EntityId>);
 	static_assert(std::is_standard_layout_v<MeshId>);
 

@@ -21,6 +21,7 @@ endif()
 add_library(
 	colby_core
 	SHARED
+		abi/anim.cpp
 		abi/camera.cpp
 		abi/console.cpp
 		abi/cvar.cpp

@@ -107,4 +107,52 @@ namespace colby::core::abi {
 		return true;
 	}
 
+	bool World::play(PoseId pose, ClipId clip, float time, bool looping) {
+		const Pose* existing = poses.get(pose);
+		if (existing == nullptr) {
+			return false;
+		}
+		const SkeletonId skeleton = existing->skeleton;
+
+		clips.bind(clip, skeleton, skeletons);
+
+		Pose* posed = poses.get_mut(pose);
+		if (posed == nullptr) {
+			return false;
+		}
+
+		posed->rest(skeletons.bones(skeleton));
+		clips.data(clip).sample(time, looping, clips.bones(clip, skeleton), posed->locals);
+		return true;
+	}
+
+	bool World::animate(PoseId pose, const Tree& tree) {
+		const Pose* existing = poses.get(pose);
+		if (existing == nullptr) {
+			return false;
+		}
+		const SkeletonId skeleton = existing->skeleton;
+
+		for (const Node& node : tree.nodes) {
+			if (const auto* clip = std::get_if<ClipNode>(&node)) {
+				clips.bind(clip->clip, skeleton, skeletons);
+			}
+		}
+
+		Pose* posed = poses.get_mut(pose);
+		if (posed == nullptr) {
+			return false;
+		}
+
+		return abi::evaluate(tree, clips, skeleton, skeletons.bones(skeleton), blending_, posed->locals);
+	}
+
+	Travel World::travel(PoseId pose, const Tree& tree) const {
+		const Pose* posed = poses.get(pose);
+		if (posed == nullptr) {
+			return Travel::NONE;
+		}
+		return abi::travel(tree, clips, skeletons.bones(posed->skeleton));
+	}
+
 } // namespace colby::core::abi

@@ -4,6 +4,7 @@
 // ported abi needs; asset, script, ui and gameplay arenas are deferred with
 // their owning steps and are documented in port.txt.
 
+#include "core/abi/anim.hpp"
 #include "core/abi/camera.hpp"
 #include "core/abi/console.hpp"
 #include "core/abi/cvar.hpp"
@@ -59,6 +60,8 @@ namespace colby::core::abi {
 		Poses poses;
 		Bodies bodies;
 		Meshes meshes;
+		/// every animation clip the world can play.
+		Clips clips;
 		/// every skeleton the renderer can move a mesh by.
 		Skeletons skeletons;
 		debug::Debug debug;
@@ -125,11 +128,21 @@ namespace colby::core::abi {
 		/// moves a body and declares that it cut rather than traveled.
 		COLBY_CORE_API bool teleport_body(BodyId id, const Transform& transform);
 
+		/// plays one clip into one pose.
+		COLBY_CORE_API bool play(PoseId pose, ClipId clip, float time, bool looping);
+
+		/// works one animation tree out into one pose.
+		COLBY_CORE_API bool animate(PoseId pose, const Tree& tree);
+
+		/// how far one animation tree carries a pose's character.
+		[[nodiscard]] COLBY_CORE_API Travel travel(PoseId pose, const Tree& tree) const;
+
 	private:
 		Physics physics_;
 		Camera camera_previous_ = Camera::DEFAULT;
 		bool camera_snap_ = false;
 		float interpolation_ = 1.0F;
+		std::vector<Transform> blending_;
 	};
 
 } // namespace colby::core::abi

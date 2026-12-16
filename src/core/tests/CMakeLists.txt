@@ -3,6 +3,7 @@ colby_add_doctest(
 	colby::core
 	main.cpp
 	abi_tests.cpp
+	anim_tests.cpp
 	camera_tests.cpp
 	console_tests.cpp
 	cvar_tests.cpp

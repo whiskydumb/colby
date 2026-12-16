@@ -31,14 +31,11 @@ namespace colby::core::abi {
 	namespace detail {
 
 		[[nodiscard]] inline float quat_dot(const Quat& one, const Quat& two) {
-			return one.x * two.x + one.y * two.y + one.z * two.z + one.w * two.w;
+			return (one.x * two.x + one.z * two.z) + (one.y * two.y + one.w * two.w);
 		}
 
 		[[nodiscard]] inline Quat quat_normalized(const Quat& held) {
 			const float length = std::sqrt(quat_dot(held, held));
-			if (length == 0.0F) {
-				return Quat(1.0F, 0.0F, 0.0F, 0.0F);
-			}
 			return Quat(held.w / length, held.x / length, held.y / length, held.z / length);
 		}
 
@@ -158,8 +155,8 @@ namespace colby::core::abi {
 		/// this transform with another applied inside it.
 		[[nodiscard]] Transform then(const Transform& child) const {
 			return {
-				position + rotation * (scale * child.position),
-				rotation * child.rotation,
+				position + colby::core::detail::glam_quat_mul_vec3(rotation, scale * child.position),
+				colby::core::detail::glam_quat_mul(rotation, child.rotation),
 				scale * child.scale,
 			};
 		}
@@ -197,9 +194,9 @@ namespace colby::core::abi {
 				return other;
 			}
 			return {
-				glm::mix(position, other.position, t),
+				colby::core::detail::glam_lerp(position, other.position, t),
 				detail::quat_slerp(rotation, other.rotation, t),
-				glm::mix(scale, other.scale, t),
+				colby::core::detail::glam_lerp(scale, other.scale, t),
 			};
 		}
 
